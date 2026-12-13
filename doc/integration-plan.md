@@ -1,12 +1,12 @@
 # s-ui 接入 L2TP/IPsec：实施与升级维护计划
 
-> 状态：已按本计划完成本地接入；验收记录见 `implementation-status.md`。尚未进行爱快实机验收。
+> 状态：待按本计划接入 `s-ui-v1.6.11`（原版未修改）；前端最终交互规范已固定见第 6 节，爱快实机验收待接入后执行。
 >
-> 编写日期：2026-12-12；后续前端调整已在同日合并，最终规范见第 6 节。
+> 修订日期：2026-12-13（基于 `s-ui-v1.6.11` 与 `l2tp-server` 代码审查更新）。
 >
-> 当前目标：`/root/projects/s-ui/s-ui-v1.6.10`。
+> 当前目标：`/root/projects/s-ui/s-ui-v1.6.11`。
 >
-> 协议参考：`/root/projects/s-ui/l2tp-server`；前端交互与布局参考：`/root/projects/s-ui/s-ui-MG/frontend/src` 及用户提供的页面截图。参考目录会继续变化，升级时须固定源码快照，不能把路径本身当作版本。
+> 协议参考：`/root/projects/s-ui/l2tp-server`；前端最终交互与布局规范见第 6 节。参考目录会继续变化，升级时须固定源码快照，不能把路径本身当作版本。
 
 ## 1. 目标、范围与不可变约束
 
@@ -42,28 +42,31 @@
 
 ## 2. 当前基线与已知差异
 
-| 项目 | s-ui v1.6.10 | 参考 l2tp-server |
+| 项目 | s-ui v1.6.11 | 参考 l2tp-server |
 | --- | --- | --- |
 | Go 模块 | `github.com/alireza0/s-ui` | `example.com/l2tp-server` |
-| go.mod 的 Go 版本 | 1.27.4 | 1.27.3 |
-| sing-box | 1.14.7 | 1.14.4 |
-| sing / sing-tun | 2026-11-30 对应伪版本 | 2026-10-23 对应伪版本 |
-| 运行对象 | 面板 + 数据库 + sing-box | 独立配置文件 + 协议服务 |
-| 用户变化 | 支持协议级 UpdateUsers/断开 | 参考 Options 不足以直接覆盖面板热更新 |
+| go.mod 的 Go 版本 | 1.27.5 | 1.27.3 |
+| sing-box | 1.14.9 | 1.14.4 |
+| sing / sing-tun | 2026-12-06 / 2026-12-10 对应伪版本 | 2026-10-23 对应伪版本 |
+| gvisor | `v0.0.0-20260727.0-sing-box-mod.1` | `v0.0.0-20260727.0-sing-box-mod.1` |
+| x/crypto / x/net / x/sys | v0.61.0 / v0.65.0 / v0.51.0 | v0.58.0 / v0.62.0 / v0.49.0 |
+| 运行对象 | 面板 + 数据库 + sing-box（原版未含 L2TP） | 独立配置文件 + 协议服务 |
+| 用户变化 | 支持协议级 UpdateUsers / `usersession.Closer` | 参考 `l2tp/inbound.go` 仅含静态用户与基础踢人，缺热更新 |
 
 以上是当前文件的记录，不是未来版本的固定要求。每次升级都重新核对实际 go.mod 和依赖 API。
 
 ### 2.1 参考实现可复用的部分
 
-- IKE、ESP、L2TP、PPP、MS-CHAPv2、密码学与 UDP 数据面。
-- 入站 Options、协议日志桥接、内存设备、每会话网络栈、ICMP 接入。
-- 准入控制、队列上限、关闭隔离期和地址池。
-- 爱快兼容补丁、SA 交接以及对应测试场景。
+- IKE、ESP、L2TP、PPP、MS-CHAPv2、密码学与 UDP 数据面（含 `27336ec` 落地的单调 ESP nonce、认证后分配 IP、事件驱动 SA 维护、UDP 缓冲与包路径优化）。
+- 入站 Options、协议日志桥接、异步内存设备、每会话网络栈、ICMP 接入。
+- 准入控制、队列上限、关闭隔离期、入站与流级资源预算（`l2tp/limits.go`、`l2tp/flows.go`）和地址池。
+- 爱快兼容补丁、SA 交接与认证/carrier 所有权加固（`internal/l2tp/auth.go`）及对应回归测试。
 
 ### 2.2 不应直接搬入的部分
 
 - `cmd/l2tp` 独立入口和配置文件/SIGHUP 循环。
-- `internal/runtime`、`internal/manager`：目标 s-ui 已有自己的 Core、Box、manager 和生命周期。
+- `l2tp/session.go` 客户端拨号实现，以及 `l2tp/server.go` / `l2tp/session.go` 中的 `init()` 及其对 `internal/client` 的注册依赖（`client.Register` / `RegisterServer` / `RegisterServerOpts`）。
+- `internal/runtime`、`internal/manager`、`internal/client`：目标 s-ui 已有自己的 Core、Box、manager 和生命周期。
 - 独立程序的构建/发布脚本、二进制文件及本地配置。
 - 未被服务端依赖的客户端路由、DNS 修改、kill-switch、系统 TUN 功能。
 
@@ -71,10 +74,10 @@
 
 参考目录不是可不加审查地整体发布的 SDK：
 
-- `l2tp/limits.go` 已有预算模型，但实际接入是否覆盖栈/连接全生命周期必须确认，不能仅凭配置类型宣称限制生效。
-- 用户热更新、改密及已有 SA/PPP 协商竞态需要补齐。
+- `l2tp/limits.go` 与 `l2tp/flows.go` 已实现会话/连接/每用户/UDP NAT/内存预算及 teardown 强制回收（含回归测试）；移植到 s-ui 时需保留并复核在用户改密、停用和入站重建路径上的完整释放。
+- 参考 `l2tp/inbound.go` 尚未实现 `UpdateUsers([]User)`，且 `CloseUserSessions` 仅遍历初始 `i.options.Users`、无用户时直接报错；接入时必须补齐用户热更新、并发快照、空用户启停及已有 SA/PPP 协商竞态处理。
 - 历史统计 tag 清理不能假定已完成。
-- 爱快 SA 交接需复核授权范围。若证明按 peer 保存，新 call 或同一 peer 的新 SA 不应自动继承旧证明；应与具体隧道、账号快照、SA/代际及有效期绑定。
+- `internal/l2tp/auth.go` 已加固认证与 carrier 所有权，移植后仍需结合爱快实机固件验收多拨与 SA 交接场景。
 - 本地协议回归和实际爱快固件验收是两件事，前者通过不等于后者通过。
 
 ## 3. 推荐目录结构与升级边界
@@ -86,8 +89,9 @@ core/protocol/l2tp/
   inbound_stub.go            不支持平台/标签的明确错误
   users.go                   UpdateUsers、CloseUserSessions、KickUserSessions
   device.go / icmp.go         每会话设备及转发
-  limits.go                  入站级资源预算
-  server.go                  协议服务构造与接口
+  limits.go / flows.go        入站级与流级资源预算及回收
+  log.go                      协议日志桥接
+  server.go                   协议服务构造与接口（去除 client 注册 init）
   dataplane/                 仅服务端依赖的数据面
   internal/
     ikev1/ esp/ l2tp/ ppp/
@@ -296,13 +300,13 @@ doc/l2tp/
 
 ## 8. 构建、部署与许可
 
-- 原版 s-ui 的 `build-tags.sh` 已包含 `with_gvisor`；保持标签与 `-checklinkname=0` 成对。
+- 原版 s-ui 的 `build-tags.sh` 统一维护了 `test`、`dev`、`release`、`windows`、`docker` 五种 profile，`BASE_TAGS` 已包含 `with_gvisor`；保持标签与 `ldflags_for`（含 `-checklinkname=0`）成对。
 - 不支持平台使用 stub，类型仍可解析，但启动给出明确错误。前端与 API 应避免承诺该平台可运行。
 - 不复制参考 go.mod 覆盖目标文件；只添加实际缺失的直接依赖并审查版本变化。
 - 目标完整构建含 SQLite、可选 Cronet/Naive 等，不能照搬独立 l2tp-server 的 `CGO_ENABLED=0` 命令。
 - 精简发布保持 `-s -w -trimpath`；具体 CGO、交叉编译器及链接参数跟随目标原版流水线。
 - 前端编译产物必须进入 `web/html` 等实际 embed 位置；只更新 Vue 源码不等于面板发布已更新。
-- 当前目录快照未提供 `.github/workflows`，未来仓库若有则逐一核对 release、Docker、Windows、开发与测试配置。
+- 目标仓库已包含 `.github/workflows/test.yml`、`release.yml`、`docker.yml`，接入与升级时需逐一核对发布、Docker、Windows、开发与测试配置。
 - 运行仅授权需要的权限。UDP/500 通常涉及低端口绑定权限；ICMP 权限另行确认。不要默认增加 CAP_NET_ADMIN。
 - 核对 Docker/服务文件的 UDP/500、UDP/4500 暴露、非 root 绑定和优雅退出。不要开放公网 UDP/1701。
 - 保留参考与第三方文件许可头、来源及修改记录，按适用许可证履行分发义务。
@@ -376,11 +380,6 @@ doc/l2tp/
 
 ## 11. 本文完成时的实际状态
 
-本节原为实施前状态。现已迁移隔离协议代码并接入后端、前端与部署配置，详细文件边界和验证结果见 `implementation-status.md`。没有启动实际 VPN 服务或改动主机网络，爱快实机验收仍待完成。
-
-
-### 最新前端调整的验证状态
-
-最新共享密码与PSK刷新图标版本已经过 `npm run build`（含vue-tsc）并嵌入 `web/html`，Linux amd64产物已使用 `-s -w -trimpath` 和CGO重新构建。当前构建沿用 test profile，不含可选Naive/Cronet出站，动态链接要求glibc ≥ 2.34。
-
-后续前端修改对应的新测试代码尚未重新运行，不能把较早版本的153项测试结果当作最终界面的测试通过证明。最新构建没有启动实际服务，爱快实机验收仍待完成。以后重新构建前端会产生新的资源名和二进制校验和，不将它们作为永久接口写死。
+- 当前工作区中的 `s-ui-v1.6.11` 为干净的原版代码，尚未接入 L2TP/IPsec。
+- 后端适配点（`core/register.go`、`core/inbound_users.go`、`core/main.go`、`core/usersession`、`service/inbounds.go`、`service/client.go`、`service/config.go`、`util/outJson.go`、`sub/*`）与前端适配点（`AppBar.vue`、`Inbound.vue`、`Client.vue`、`Clients.vue`、`QrCode.vue`、`DocLink.vue`、`types/inbounds.ts`、`types/clients.ts`、`plugins/vuetify.ts`、`plugins/docs.ts`）均已在 `s-ui-v1.6.11` 中核对确认存在。
+- 后续向 `s-ui-v1.6.11` 接入及未来原版升级重接入时，直接按第 6 节最终前端规范、第 9 节分阶段门槛与第 10 节重接入清单执行；完成后需运行完整 Go/前端测试、嵌入 `web/html` 产物并进行爱快实机验收。
