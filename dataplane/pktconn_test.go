@@ -13,6 +13,36 @@ import (
 	"time"
 )
 
+func TestPacketConnActivePeerSurvivesFlood(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := NewPacketConn(conn)
+	defer pc.Close()
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 4500}
+	local := mustAddr("127.0.0.2")
+	pc.remember(peer, local)
+	for n := range 10000 {
+		pc.remember(&net.UDPAddr{IP: net.IPv4(198, 51, byte(n>>8), byte(n)), Port: 4500}, mustAddr("127.0.0.1"))
+		if n%64 == 0 {
+			if got, ok := pc.lookup(peer); !ok || got != local {
+				t.Fatal("active peer evicted by source flood")
+			}
+		}
+	}
+	if got, ok := pc.lookup(peer); !ok || got != local {
+		t.Fatal("active binding lost")
+	}
+	if len(pc.locals) != peerAddrMax || pc.lru.Len() != peerAddrMax {
+		t.Fatal("LRU capacity incorrect")
+	}
+	pc.remember(peer, mustAddr("127.0.0.3"))
+	if got, _ := pc.lookup(peer); got != mustAddr("127.0.0.3") {
+		t.Fatal("changed local address not updated")
+	}
+}
+
 func mustAddr(s string) netip.Addr { return netip.MustParseAddr(s) }
 
 // The behaviour under test is only observable on a socket bound to the wildcard,

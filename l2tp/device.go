@@ -21,6 +21,8 @@ type packetDevice struct {
 	cancel   context.CancelFunc
 	endpoint *channel.Endpoint
 	stack    tun.Stack
+	handler  *sessionHandler
+	release  func()
 	once     sync.Once
 }
 
@@ -54,7 +56,7 @@ func (d *packetDevice) Write(b []byte) (int, error) {
 	if len(b) < 20 || b[0]>>4 != 4 {
 		return 0, io.ErrUnexpectedEOF
 	}
-	pkt := gs.NewPacketBuffer(gs.PacketBufferOptions{Payload: buffer.MakeWithData(append([]byte(nil), b...))})
+	pkt := gs.NewPacketBuffer(gs.PacketBufferOptions{Payload: buffer.MakeWithData(b)})
 	defer pkt.DecRef()
 	d.endpoint.InjectInbound(header.IPv4ProtocolNumber, pkt)
 	return len(b), nil
@@ -77,6 +79,12 @@ func (d *packetDevice) Close() error {
 		d.endpoint.Close()
 		if d.stack != nil {
 			_ = d.stack.Close()
+		}
+		if d.handler != nil {
+			d.handler.close()
+		}
+		if d.release != nil {
+			d.release()
 		}
 	})
 	return nil

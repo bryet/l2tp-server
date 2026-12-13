@@ -32,6 +32,7 @@ const (
 	maxServerTunnels = 1024
 	maxServerCalls   = 4096
 	maxCryptoPeers   = 2048
+	maxSAsPerPeer    = 16
 )
 
 // Crypto peers, L2TP control tunnels and authenticated PPP calls are separate.
@@ -47,7 +48,8 @@ type Server struct {
 	gateway           net.IP
 	logger            *vlog.Logger
 	gate              *dataplane.Gate
-	mu                sync.Mutex
+	mu                sync.RWMutex
+	authFailures      authLimiter
 	byCookie          map[[8]byte]*serverPeer
 	bySPI             map[uint32]*serverPeer
 	byIP              map[uint32]*serverCall
@@ -153,9 +155,9 @@ func (s *Server) dispatchIKE(msg []byte, addr *net.UDPAddr, natt bool) {
 		return
 	}
 	if !ikev1.IsInitialMainMode(msg) {
-		s.mu.Lock()
+		s.mu.RLock()
 		known := s.byCookie[cookie] != nil
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		if !known {
 			return
 		}
@@ -235,8 +237,8 @@ func (s *Server) peerBySPI(pkt []byte) *serverPeer {
 	if len(pkt) < 4 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.bySPI[binary.BigEndian.Uint32(pkt)]
 }
 func (s *Server) mapSPI(spi uint32, p *serverPeer) {
@@ -251,8 +253,8 @@ func (s *Server) peerByIP(ip net.IP) *serverCall {
 	if v4 == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.byIP[binary.BigEndian.Uint32(v4)]
 }
 func (s *Server) removePeer(p *serverPeer, err error) { s.removePeerIfIdle(p, err, false) }
@@ -363,9 +365,14 @@ func (p *serverPeer) noteIKEAddr(addr *net.UDPAddr, natt bool) {
 		p.srv.logger.Printf("l2tp: authenticated IKE endpoint %s -> %s (cookie=%x NAT-T=%v)", old, addr, p.cookie, natt)
 	}
 }
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	return a != nil && b != nil && a.Port == b.Port && a.Zone == b.Zone && a.IP.Equal(b.IP)
+}
 func (p *serverPeer) noteAddr(addr *net.UDPAddr) {
 	p.mu.Lock()
-	p.nattAddr = cloneUDPAddr(addr)
+	if !sameUDPAddr(p.nattAddr, addr) {
+		p.nattAddr = cloneUDPAddr(addr)
+	}
 	p.mu.Unlock()
 }
 func (p *serverPeer) sendIKE(msg []byte, _ bool) error {
@@ -424,31 +431,56 @@ func (p *serverPeer) handleESP(pkt []byte, addr *net.UDPAddr) {
 }
 func (p *serverPeer) Established(r ikev1.Result) {
 	p.releaseAdmission()
+	p.srv.mu.Lock()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
+		p.srv.mu.Unlock()
 		return
 	}
 	identity, err := makePeerIdentity(r.PeerID, r.Transport, p.addr.IP)
 	if err != nil {
 		p.mu.Unlock()
+		p.srv.mu.Unlock()
 		go p.srv.removePeer(p, err)
 		return
 	}
 	if p.identity.valid && p.identity != identity {
 		p.mu.Unlock()
+		p.srv.mu.Unlock()
 		go p.srv.removePeer(p, errors.New("l2tp: IKE renewal changed client identity"))
 		return
 	}
 	p.identity = identity
-	p.sa = newESPSA(r)
-	p.inSPI = r.InSPI
 	if p.sas == nil {
 		p.sas = map[uint32]timedSA{}
 	}
-	p.sas[r.InSPI] = timedSA{sa: p.sa, expires: time.Now().Add(r.Lifetime), transport: r.Transport}
+	if _, exists := p.sas[r.InSPI]; !exists && len(p.sas) >= maxSAsPerPeer {
+		var oldest uint32
+		var at time.Time
+		found := false
+		for spi, e := range p.sas {
+			if spi == p.inSPI {
+				continue
+			}
+			if !found || e.installed.Before(at) {
+				oldest, at, found = spi, e.installed, true
+			}
+		}
+		delete(p.sas, oldest)
+		if p.srv.bySPI[oldest] == p {
+			delete(p.srv.bySPI, oldest)
+		}
+	}
+	p.sa = newESPSA(r)
+	p.inSPI = r.InSPI
+	now := time.Now()
+	p.sas[r.InSPI] = timedSA{sa: p.sa, installed: now, expires: now.Add(r.Lifetime), transport: r.Transport}
+	if p.srv.byCookie[p.cookie] == p {
+		p.srv.bySPI[r.InSPI] = p
+	}
 	p.mu.Unlock()
-	p.srv.mapSPI(r.InSPI, p)
+	p.srv.mu.Unlock()
 	// Only renew carriers of tunnels already bound to this crypto peer. A new
 	// peer with the same identity may be a concurrent login, not a renewal.
 	p.mu.Lock()
@@ -601,5 +633,6 @@ func ipv4Dst(pkt []byte) net.IP {
 type timedSA struct {
 	transport ikev1.TransportPolicy
 	sa        *esp.SA
+	installed time.Time
 	expires   time.Time
 }

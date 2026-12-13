@@ -5,8 +5,12 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
+	"math"
+	"slices"
 )
 
 // ESPCrypter is an allocation-conscious cipher for the ESP data path. Unlike
@@ -99,6 +103,7 @@ func NewAESCBCESPCrypter(keyBits int, encKey []byte, integ *Integrity, integKey 
 // 8-octet explicit IV on the wire, and a 16-octet tag. It holds the keyed AEAD
 // built once, so the per-packet path constructs nothing.
 type espAEAD struct {
+	ivSeq uint64 // never reset while the encryption key is retained
 	aead  cipher.AEAD
 	salt  [4]byte
 	nonce []byte // reused 12-octet nonce buffer (single-goroutine per direction)
@@ -110,6 +115,8 @@ func newESPAEAD(aead cipher.AEAD, salt []byte) *espAEAD {
 	return g
 }
 
+var ErrESPNonceExhausted = errors.New("cryptoutil: ESP nonce exhausted; rekey required")
+
 func (g *espAEAD) Overhead() int { return 8 + 16 } // explicit IV + tag
 func (g *espAEAD) BlockLen() int { return 1 }
 
@@ -120,9 +127,11 @@ func (g *espAEAD) Seal(dst, aad, plaintext []byte) ([]byte, error) {
 		g.nonce = make([]byte, 12)
 		copy(g.nonce[0:4], g.salt[:])
 	}
-	if _, err := rand.Read(g.nonce[4:12]); err != nil {
-		return nil, err
+	if g.ivSeq == math.MaxUint64 {
+		return nil, ErrESPNonceExhausted
 	}
+	g.ivSeq++
+	binary.BigEndian.PutUint64(g.nonce[4:12], g.ivSeq)
 	// Write the explicit IV first, then seal appending the ciphertext+tag
 	// directly after it in dst.
 	dst = append(dst, g.nonce[4:12]...)
@@ -160,7 +169,8 @@ func (c *espCBC) Seal(dst, aad, plaintext []byte) ([]byte, error) {
 	}
 	start := len(dst)
 	// Reserve IV + ciphertext region, then fill.
-	dst = append(dst, make([]byte, aes.BlockSize+len(plaintext))...)
+	dst = slices.Grow(dst, aes.BlockSize+len(plaintext)+c.integ.ICVLen)
+	dst = dst[:start+aes.BlockSize+len(plaintext)]
 	iv := dst[start : start+aes.BlockSize]
 	if _, err := rand.Read(iv); err != nil {
 		return nil, err
@@ -197,7 +207,8 @@ func (c *espCBC) Open(dst, aad, ivCtIcv []byte) ([]byte, error) {
 		return nil, fmt.Errorf("cryptoutil: CBC ciphertext not block-aligned")
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, len(ct))...)
+	dst = slices.Grow(dst, len(ct))
+	dst = dst[:start+len(ct)]
 	cipher.NewCBCDecrypter(c.block, iv).CryptBlocks(dst[start:], ct)
 	return dst, nil
 }

@@ -18,12 +18,12 @@ type User struct {
 }
 
 type Options struct {
-	Listen     string `json:"listen,omitempty"`
-	ListenPort uint16 `json:"listen_port,omitempty"`
-	PublicIP   string `json:"public_ip"`
-	PSK        string `json:"psk"`
-	Pool       string `json:"pool,omitempty"`
-	Users      []User `json:"users,omitempty"`
+	Listen     string         `json:"listen,omitempty"`
+	ListenPort uint16         `json:"listen_port,omitempty"`
+	PublicIP   string         `json:"public_ip"`
+	PSK        string         `json:"psk"`
+	Pool       string         `json:"pool,omitempty"`
+	Users      []User         `json:"users,omitempty"`
 	Limits     ResourceLimits `json:"limits,omitempty"`
 }
 
@@ -52,6 +52,9 @@ func (o *Options) validate() error {
 	p, err := netip.ParsePrefix(o.Pool)
 	if err != nil || !p.Addr().Is4() || p.Bits() < 16 || p.Bits() > 29 || p != p.Masked() || !p.Addr().IsPrivate() {
 		return fmt.Errorf("l2tp: pool must be a canonical private IPv4 /16 through /29 subnet")
+	}
+	if len(o.Users) == 0 {
+		return fmt.Errorf("l2tp: at least one user is required")
 	}
 	names := make(map[string]bool)
 	for _, u := range o.Users {

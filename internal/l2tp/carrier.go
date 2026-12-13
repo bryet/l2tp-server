@@ -14,6 +14,7 @@ type carrierTransition struct {
 	key          carrierKey
 	policy       ikev1.TransportPolicy
 	expires      time.Time
+	calls        map[uint16]*serverCall
 	proofs       map[uint16]*ppp.CarrierProof
 	verified     map[uint16]bool
 	firstData    map[uint16][]byte
@@ -85,6 +86,7 @@ func (t *serverControl) startCandidate(p *serverPeer, spi uint32, policy ikev1.T
 	}
 	t.mu.Unlock()
 	proofs := make(map[uint16]*ppp.CarrierProof)
+	proofCalls := make(map[uint16]*serverCall)
 	for _, c := range calls {
 		c.mu.Lock()
 		ps, authenticated, closed := c.ppp, c.username != "", c.closed || c.draining
@@ -102,13 +104,14 @@ func (t *serverControl) startCandidate(p *serverPeer, spi uint32, policy ikev1.T
 			return nil
 		}
 		proofs[c.id] = proof
+		proofCalls[c.id] = c
 	}
 	t.mu.Lock()
 	if t.pendingCarrier != pending || t.closed {
 		t.mu.Unlock()
 		return nil
 	}
-	pending.proofs = proofs
+	pending.proofs, pending.calls = proofs, proofCalls
 	pending.initializing = false
 	t.mu.Unlock()
 	t.srv.logger.Printf("l2tp: validating replacement carrier tunnel=%d cookie=%x SPI=%#x accounts=%d", t.tunnel.LocalTunnelID(), p.cookie, spi, len(pending.proofs))
@@ -184,7 +187,7 @@ func (t *serverControl) sendCandidatePPP(pending *carrierTransition, id uint16, 
 		return net.ErrClosed
 	}
 	packet := marshalData(uint16(t.tunnel.peerTunnelID.Load()), peerID, frame)
-	out, err := entry.sa.Encapsulate(wrapUDP(packet, t.key.destination, t.key.source), ipProtoUDP)
+	out, err := encapsulateL2TP(entry.sa, packet, t.key.destination, t.key.source)
 	if err != nil {
 		return err
 	}
@@ -216,7 +219,7 @@ func (t *serverControl) receiveCandidate(p *serverPeer, spi uint32, policy ikev1
 		return
 	}
 	proof := pending.proofs[h.sessionID]
-	if proof == nil {
+	if proof == nil || t.calls[h.sessionID] != pending.calls[h.sessionID] {
 		t.mu.Unlock()
 		return
 	}
@@ -254,7 +257,7 @@ func (t *serverControl) commitCandidate(pending *carrierTransition) {
 		if closed {
 			continue
 		}
-		if user != "" && !pending.verified[id] {
+		if user != "" && (!pending.verified[id] || pending.calls[id] != c) {
 			t.mu.Unlock()
 			return
 		}
@@ -263,9 +266,9 @@ func (t *serverControl) commitCandidate(pending *carrierTransition) {
 		}
 	}
 	if t.provedPeers == nil {
-		t.provedPeers = make(map[*serverPeer]bool)
+		t.provedPeers = make(map[*serverPeer]map[*serverCall]string)
 	}
-	if len(t.provedPeers) >= 512 && !t.provedPeers[pending.key.peer] {
+	if len(t.provedPeers) >= 512 && t.provedPeers[pending.key.peer] == nil {
 		t.mu.Unlock()
 		return
 	}
@@ -273,9 +276,19 @@ func (t *serverControl) commitCandidate(pending *carrierTransition) {
 		t.mu.Unlock()
 		return
 	}
-	t.provedPeers[pending.key.peer] = true
+	proved := make(map[*serverCall]string)
+	for id, c := range pending.calls {
+		if t.calls[id] == c && pending.verified[id] {
+			c.mu.Lock()
+			proved[c] = c.username
+			c.mu.Unlock()
+		}
+	}
+	t.provedPeers[pending.key.peer] = proved
+	t.authRevision++
 	if !t.addCarrierLocked(pending.key.peer, pending.key.spi, pending.policy, true) {
 		delete(t.provedPeers, pending.key.peer)
+		delete(t.authorizedPeers, pending.key.peer)
 		t.pendingCarrier = nil
 		t.mu.Unlock()
 		return

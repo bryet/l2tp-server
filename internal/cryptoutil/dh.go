@@ -92,13 +92,19 @@ type modpGroup struct {
 func (m *modpGroup) ID() uint16 { return m.id }
 
 func (m *modpGroup) Generate() ([]byte, error) {
-	// Private exponent: a random value in [2, prime-2]. 320 bits of entropy is
-	// comfortably above the security level of MODP-2048.
-	priv, err := rand.Int(rand.Reader, new(big.Int).Sub(m.prime, big.NewInt(2)))
-	if err != nil {
+	// RFC 3526 recommends twice the security strength in exponent entropy:
+	// 256 bits for group 14 and 320 bits for group 15. Public values remain
+	// full-width and undergo the same interval validation on receipt.
+	bits := 256
+	if m.size >= 384 {
+		bits = 320
+	}
+	exponent := make([]byte, bits/8)
+	if _, err := rand.Read(exponent); err != nil {
 		return nil, err
 	}
-	priv.Add(priv, big.NewInt(2))
+	exponent[0] |= 0x80
+	priv := new(big.Int).SetBytes(exponent)
 	m.priv = priv
 	pub := new(big.Int).Exp(m.g, priv, m.prime)
 	return leftPad(pub.Bytes(), m.size), nil

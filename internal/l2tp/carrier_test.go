@@ -25,7 +25,7 @@ func authenticateCarrierCall(t *testing.T, c *serverCall, user, password string)
 	c.ppp.Close()
 	handler := &sharedPPPHandler{}
 	client := ppp.New(user, password, carrierTestTransport(func(b []byte) error { toServer <- bytes.Clone(b); return nil }), handler)
-	server := ppp.NewServer(ppp.ServerConfig{ClientIP: c.address, ServerIP: c.control.srv.gateway,
+	server := ppp.NewServer(ppp.ServerConfig{ServerIP: c.control.srv.gateway, AssignIP: c.assignIP,
 		Auth: func(u string) (string, bool) { return password, u == user }},
 		carrierTestTransport(func(b []byte) error { toClient <- bytes.Clone(b); return nil }), serverCallPPP{c})
 	c.ppp = server
@@ -47,6 +47,7 @@ func authenticateCarrierCall(t *testing.T, c *serverCall, user, password string)
 			server.Receive(b)
 		case b := <-toClient:
 			client.Receive(b)
+		case <-time.After(time.Millisecond):
 		case <-deadline.C:
 			t.Fatal("PPP authentication stalled")
 		}
@@ -122,7 +123,7 @@ func TestIKuaiTwoLinesProveReplacementBeforeOldSADelete(t *testing.T) {
 	if a.closed || b.closed || !ac.ready || !bc.ready || ac.username != "alice" || bc.username != "bob" {
 		t.Fatal("old SA delete damaged authenticated sibling lines")
 	}
-	if ac.address.Equal(bc.address) {
+	if ac.address == bc.address {
 		t.Fatal("lines share address")
 	}
 }
@@ -141,7 +142,7 @@ func TestIKuaiReplacementRejectsWrongAccountAndSurvivesEarlyDelete(t *testing.T)
 	}
 	wrong := pppCarrierResponse(t, pending.proofs[1].Challenge(), "alice", "wrong-password")
 	control.receiveCandidate(q, 3, policy, header{tunnelID: control.tunnel.localTunnelID, sessionID: 1, payload: wrong})
-	if control.current.peer != p || control.provedPeers[q] {
+	if control.current.peer != p || control.provedPeers[q] != nil {
 		t.Fatal("wrong credential moved carrier")
 	}
 	p.DeleteESP(2)

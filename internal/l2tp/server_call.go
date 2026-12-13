@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -22,7 +23,9 @@ type serverCall struct {
 	mu                                      sync.Mutex
 	ppp                                     *ppp.ServerSession
 	username                                string
-	address                                 net.IP
+	authPeer                                *serverPeer
+	address                                 netip.Addr
+	deviceGen                               uint64
 	mtu                                     uint16
 	ready, closed, draining, creatingDevice bool
 	device                                  io.ReadWriteCloser
@@ -47,21 +50,17 @@ func (t *serverControl) CallUp(id uint16) {
 		t.tunnel.CloseCall(id, errors.New("l2tp: server call capacity exhausted"))
 		return
 	}
-	address, err := s.pool.Allocate()
-	if err != nil {
-		t.mu.Unlock()
-		s.mu.Unlock()
-		t.tunnel.CloseCall(id, err)
-		return
-	}
-	call := &serverCall{control: t, id: id, address: address, done: make(chan struct{})}
-	call.ppp = ppp.NewServer(ppp.ServerConfig{ClientIP: address, ServerIP: s.gateway, DNS: s.cfg.DNS, Auth: s.auth}, callTransport{t.tunnel, id}, serverCallPPP{call})
+	call := &serverCall{control: t, id: id, authPeer: t.current.peer, done: make(chan struct{})}
+	call.ppp = ppp.NewServer(ppp.ServerConfig{
+		ServerIP: s.gateway, DNS: s.cfg.DNS, Auth: s.auth, AssignIP: call.assignIP,
+		AuthAllowed: func(user string) bool { return s.authAllowed(t.key.identity, user) },
+		AuthResult:  func(user string, success bool) { s.authResult(t.key.identity, user, success) },
+	}, callTransport{t.tunnel, id}, serverCallPPP{call})
 	t.calls[id] = call
 	s.callCount++
-	s.byIP[binary.BigEndian.Uint32(address.To4())] = call
 	t.mu.Unlock()
 	s.mu.Unlock()
-	s.logger.Printf("l2tp: L2TP session up tunnel=%d session=%d assigning %s", t.tunnel.LocalTunnelID(), id, address)
+	s.logger.Printf("l2tp: L2TP session up tunnel=%d session=%d awaiting PPP authentication", t.tunnel.LocalTunnelID(), id)
 	go call.monitorSetup()
 	call.ppp.Start()
 }
@@ -81,8 +80,36 @@ func (t *serverControl) CallClosed(id uint16, err error) {
 		call.drain(err)
 	}
 }
+func (c *serverCall) assignIP(user string) (net.IP, error) {
+	s := c.control.srv
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.control.mu.Lock()
+	defer c.control.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.draining {
+		return nil, net.ErrClosed
+	}
+	if c.username != "" && c.username != user {
+		return nil, errors.New("l2tp: PPP reauthentication changed account")
+	}
+	if c.address.IsValid() {
+		return c.address.AsSlice(), nil
+	}
+	address, err := s.pool.Allocate()
+	if err != nil {
+		return nil, err
+	}
+	c.address, _ = netip.AddrFromSlice(address.To4())
+	c.username = user
+	c.control.authRevision++
+	s.byIP[binary.BigEndian.Uint32(c.address.AsSlice())] = c
+	return address, nil
+}
+
 func (c *serverCall) monitorSetup() {
-	timer := time.NewTimer(time.Minute)
+	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-c.done:
@@ -110,15 +137,23 @@ func (c *serverCall) drain(err error) bool {
 	}
 	c.draining = true
 	c.ready = false
+	c.deviceGen++
+	c.creatingDevice = false
 	device, ps := c.device, c.ppp
 	c.device = nil
-	c.drainTimer = time.AfterFunc(31*time.Second, func() { c.control.srv.removeCall(c, err) })
+	assigned := c.address.IsValid()
+	if assigned {
+		c.drainTimer = time.AfterFunc(31*time.Second, func() { c.control.srv.removeCall(c, err) })
+	}
 	c.mu.Unlock()
 	if device != nil {
-		_ = device.Close()
+		go device.Close()
 	}
 	if ps != nil {
 		go ps.Close()
+	}
+	if !assigned {
+		c.control.srv.removeCall(c, err)
 	}
 	return true
 }
@@ -135,6 +170,8 @@ func (s *Server) removeCall(c *serverCall, err error) {
 		return
 	}
 	c.closed, c.ready = true, false
+	c.deviceGen++
+	c.creatingDevice = false
 	close(c.done)
 	if c.drainTimer != nil {
 		c.drainTimer.Stop()
@@ -145,16 +182,24 @@ func (s *Server) removeCall(c *serverCall, err error) {
 		delete(t.calls, c.id)
 		s.callCount--
 	}
-	key := binary.BigEndian.Uint32(address.To4())
-	if s.byIP[key] == c {
-		delete(s.byIP, key)
+	for _, calls := range t.provedPeers {
+		delete(calls, c)
+	}
+	t.authRevision++
+	if address.IsValid() {
+		key := binary.BigEndian.Uint32(address.AsSlice())
+		if s.byIP[key] == c {
+			delete(s.byIP, key)
+		}
 	}
 	c.mu.Unlock()
 	t.mu.Unlock()
 	s.mu.Unlock()
-	s.pool.Release(address)
+	if address.IsValid() {
+		s.pool.Release(address.AsSlice())
+	}
 	if device != nil {
-		_ = device.Close()
+		go device.Close()
 	}
 	if ps != nil {
 		go ps.Close()
@@ -165,12 +210,12 @@ func (c *serverCall) dataFrame(frame []byte) {
 	if ip, ok := ppp.IsIP(frame); ok {
 		c.mu.Lock()
 		ready := c.ready && !c.closed && !c.draining
-		device, address := c.device, append(net.IP(nil), c.address...)
+		device, address := c.device, c.address
 		c.mu.Unlock()
 		if !ready || len(ip) < 20 || ip[0]>>4 != 4 {
 			return
 		}
-		if !net.IP(ip[12:16]).Equal(address) {
+		if netip.AddrFrom4([4]byte(ip[12:16])) != address {
 			c.mu.Lock()
 			warn := !c.sourceWarned
 			c.sourceWarned = true
@@ -215,9 +260,9 @@ func (c *serverCall) dataFrame(frame []byte) {
 func (c *serverCall) sendIP(packet []byte, feedback func([]byte)) error {
 	c.mu.Lock()
 	ready := c.ready && !c.closed && !c.draining
-	address, mtu := append(net.IP(nil), c.address...), int(c.mtu)
+	address, mtu := c.address, int(c.mtu)
 	c.mu.Unlock()
-	if !ready || !ipv4Dst(packet).Equal(address) {
+	if !ready || len(packet) < 20 || packet[0]>>4 != 4 || netip.AddrFrom4([4]byte(packet[16:20])) != address {
 		return nil
 	}
 	// Existing PMTU/fragment logic uses a call-specific sender, not another
@@ -263,6 +308,7 @@ type serverCallPPP struct{ call *serverCall }
 
 func (h serverCallPPP) Authenticated(user, password string, nt [mschap.NTResponseLen]byte) {
 	c := h.call
+	c.control.mu.Lock()
 	c.mu.Lock()
 	// One call has one immutable account, including full LCP renegotiation.
 	// Reject identity changes rather than routing a newly authenticated user
@@ -270,8 +316,10 @@ func (h serverCallPPP) Authenticated(user, password string, nt [mschap.NTRespons
 	changed := c.username != "" && c.username != user && !c.closed && !c.draining
 	if c.username == "" && !c.closed && !c.draining {
 		c.username = user
+		c.control.authRevision++
 	}
 	c.mu.Unlock()
+	c.control.mu.Unlock()
 	if changed {
 		c.beginDrain(errors.New("l2tp: PPP reauthentication changed account"))
 	}
@@ -284,24 +332,33 @@ func (h serverCallPPP) NetworkUp(mtu uint16) {
 		return
 	}
 	c.creatingDevice = true
-	user, address := c.username, append(net.IP(nil), c.address...)
+	c.deviceGen++
+	gen := c.deviceGen
+	user, address := c.username, c.address
 	c.mu.Unlock()
+	go c.createDevice(gen, user, address, mtu)
+}
+
+func (c *serverCall) createDevice(gen uint64, user string, address netip.Addr, mtu uint16) {
 	var device io.ReadWriteCloser
 	var err error
 	if factory := c.control.srv.cfg.PacketDeviceFactory; factory != nil {
-		device, err = factory(user, address, mtu)
+		device, err = factory(user, address.AsSlice(), mtu)
 		if err == nil && device == nil {
 			err = errors.New("l2tp: nil packet device")
 		}
 	}
 	c.mu.Lock()
-	c.creatingDevice = false
-	if err != nil || c.closed || c.draining {
+	current := c.deviceGen == gen && !c.closed && !c.draining
+	if current {
+		c.creatingDevice = false
+	}
+	if err != nil || !current {
 		c.mu.Unlock()
 		if device != nil {
-			device.Close()
+			_ = device.Close()
 		}
-		if err != nil {
+		if err != nil && current {
 			c.beginDrain(fmt.Errorf("l2tp: packet device: %w", err))
 		}
 		return
@@ -316,12 +373,14 @@ func (h serverCallPPP) NetworkUp(mtu uint16) {
 func (h serverCallPPP) NetworkDown() {
 	c := h.call
 	c.mu.Lock()
+	c.deviceGen++
+	c.creatingDevice = false
 	device := c.device
 	c.device = nil
 	c.ready = false
 	c.mu.Unlock()
 	if device != nil {
-		device.Close()
+		go device.Close()
 	}
 }
 func (h serverCallPPP) Closed(err error) { h.call.beginDrain(err) }

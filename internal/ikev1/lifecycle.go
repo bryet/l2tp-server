@@ -81,14 +81,50 @@ func (s *Session) installLifetimeLocked(d time.Duration) {
 		numerator = 9
 	}
 	s.rekeyAt = now.Add(d * time.Duration(numerator) / 10)
+	s.scheduleLifetimeLocked()
+}
+
+func (s *Session) scheduleLifetimeLocked() {
 	if s.lifetimeTimer != nil {
 		s.lifetimeTimer.Stop()
 	}
-	s.lifetimeTimer = time.AfterFunc(min(time.Second, d/10), s.maintain)
+	s.lifetimeGeneration++
+	if s.closed || s.retired || !s.established || !s.cfg.ManageLifetime {
+		return
+	}
+	owner := s
+	if s.renewalRoot != nil {
+		owner = s.renewalRoot
+	}
+	next := time.Unix(0, owner.dataDeadline.Load())
+	include := func(at time.Time) {
+		if !at.IsZero() && (next.IsZero() || at.Before(next)) {
+			next = at
+		}
+	}
+	if !s.rekeying && time.Now().Before(s.ikeDeadline) {
+		include(s.rekeyAt)
+	}
+	include(s.renewAt)
+	// IKE expiry prevents further Quick Modes, but never expires a valid ESP SA.
+	if time.Now().Before(s.ikeDeadline) {
+		include(s.ikeDeadline)
+	}
+	for _, expiry := range s.exchangeExpiry {
+		include(expiry)
+	}
+	s.lifetimeNext = next
+	gen := s.lifetimeGeneration
+	s.lifetimeTimer = time.AfterFunc(max(time.Millisecond, time.Until(next)), func() { s.maintainGeneration(gen) })
 }
 
-func (s *Session) maintain() {
+func (s *Session) maintain() { s.maintainGeneration(0) }
+func (s *Session) maintainGeneration(gen uint64) {
 	s.mu.Lock()
+	if gen != 0 && gen != s.lifetimeGeneration {
+		s.mu.Unlock()
+		return
+	}
 	if s.closed || s.retired || !s.established {
 		s.mu.Unlock()
 		return
@@ -108,23 +144,28 @@ func (s *Session) maintain() {
 	var stale []*Session
 	for id, expiry := range s.exchangeExpiry {
 		if !now.Before(expiry) {
-			stale = append(stale, s.exchanges[id])
+			child := s.exchanges[id]
+			stale = append(stale, child)
+			if child != nil && s.rekeying && s.rekeyID == id {
+				s.rekeying = false
+				s.dataRekeyPending.Store(false)
+				s.rekeyAt = now.Add(5 * time.Second)
+			}
 			delete(s.exchanges, id)
 			delete(s.exchangeExpiry, id)
 		}
 	}
-	renew := !now.Before(s.renewAt)
+	renew := !s.renewAt.IsZero() && !now.Before(s.renewAt)
 	if renew {
 		s.renewAt = now.Add(10 * time.Second)
 	}
-	start := !renew && !s.rekeying && !now.Before(s.rekeyAt)
-	next := time.Second
-	for _, deadline := range []time.Time{deadline, s.rekeyAt, s.renewAt} {
-		if remaining := deadline.Sub(now); remaining > 0 && remaining < next {
-			next = remaining
-		}
+	start := !renew && !s.rekeying && !now.Before(s.rekeyAt) && now.Before(s.ikeDeadline)
+	// Reserve a retry event before releasing the lock; Rekey replaces it with
+	// the exchange expiry or the newly installed SA's deadline.
+	if start {
+		s.rekeyAt = now.Add(5 * time.Second)
 	}
-	s.lifetimeTimer = time.AfterFunc(max(time.Millisecond, next), s.maintain)
+	s.scheduleLifetimeLocked()
 	s.mu.Unlock()
 	for _, child := range stale {
 		child.Close()
@@ -181,7 +222,7 @@ func (s *Session) Rekey() error {
 	if child == nil {
 		return errors.New("ikev1: too many Quick Mode exchanges")
 	}
-	s.rekeying = true
+	s.rekeying, s.rekeyID = true, id
 	child.mu.Lock()
 	err := child.startQuickMode()
 	child.mu.Unlock()
@@ -189,6 +230,7 @@ func (s *Session) Rekey() error {
 		s.rekeying = false
 		s.rekeyAt = time.Now().Add(5 * time.Second)
 	}
+	s.scheduleLifetimeLocked()
 	return err
 }
 
@@ -226,6 +268,7 @@ func (s *Session) newQuickLocked(id uint32, role Role) *Session {
 	s.usedQuickIDs[id] = struct{}{}
 	s.exchanges[id] = child
 	s.exchangeExpiry[id] = time.Now().Add(30 * time.Second)
+	s.scheduleLifetimeLocked()
 	return child
 }
 
@@ -267,8 +310,13 @@ func (h quickHandler) Established(r Result) {
 	if s.closed {
 		return
 	}
-	if child := s.exchanges[h.id]; child != nil && child.cfg.Role == Initiator {
+	if s.rekeying && s.rekeyID == h.id {
 		s.rekeying = false
+	}
+	if s.renewalRoot != nil {
+		// Quick Mode on the renewed control SA extends the owner's data SA,
+		// not just this child's local deadline.
+		s.renewalRoot.dataDeadline.Store(time.Now().Add(r.Lifetime).UnixNano())
 	}
 	s.installLifetimeLocked(r.Lifetime)
 	s.cfg.Handler.Established(r)
@@ -280,12 +328,16 @@ func (h quickHandler) Failed(err error) {
 	if s.closed || s.retired {
 		return
 	}
+	if s.rekeying && s.rekeyID != h.id {
+		return
+	}
 	s.rekeying = false
 	s.dataRekeyPending.Store(false)
 	if s.renewalRoot != nil {
 		s.renewalRoot.dataRekeyPending.Store(false)
 	}
 	s.rekeyAt = time.Now().Add(5 * time.Second)
+	s.scheduleLifetimeLocked()
 	s.logger.Printf("ikev1: rekey failed, retaining unexpired SA: %v", err)
 }
 
@@ -336,5 +388,6 @@ func (s *Session) processDelete(body []byte) error {
 			}
 		}
 	}
+	s.scheduleLifetimeLocked()
 	return nil
 }

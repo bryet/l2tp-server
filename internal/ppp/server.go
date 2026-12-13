@@ -28,9 +28,15 @@ type ServerHandler interface {
 // ServerConfig is the addressing a server assigns a client over IPCP.
 type ServerConfig struct {
 	ClientIP net.IP // address assigned to the client
-	ServerIP net.IP // server's own inner address (its IPCP request)
-	DNS      []net.IP
-	Auth     Authenticator
+	// AssignIP is called only after authentication, before IPCP. ClientIP
+	// remains supported for static-address callers.
+	AssignIP func(username string) (net.IP, error)
+	// AuthAllowed/ AuthResult allow the carrier to bound repeated failures.
+	AuthAllowed func(username string) bool
+	AuthResult  func(username string, success bool)
+	ServerIP    net.IP // server's own inner address (its IPCP request)
+	DNS         []net.IP
+	Auth        Authenticator
 	// NoAuth runs the link without PPP-level authentication: LCP omits the
 	// Auth-Protocol option and the link goes straight to IPCP with no CHAP
 	// challenge. It is for carriers that authenticate above PPP -- Fortinet, whose
@@ -51,10 +57,12 @@ type ServerSession struct {
 	tr              Transport
 	h               ServerHandler
 
-	mu    sync.Mutex
-	phase phase
-	magic uint32
-	reqID byte
+	mu                sync.Mutex
+	events            []func()
+	dispatchingEvents bool
+	phase             phase
+	magic             uint32
+	reqID             byte
 
 	lcpReqID                    byte
 	lcpConfigReq                []byte // the outstanding request, for retransmission
@@ -99,7 +107,7 @@ func NewServer(cfg ServerConfig, tr Transport, h ServerHandler) *ServerSession {
 // demands MS-CHAPv2 authentication.
 func (s *ServerSession) Start() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockAndDeliver()
 	if s.phase != phaseClosed {
 		s.sendLCPConfigReq()
 	}
@@ -109,7 +117,7 @@ func (s *ServerSession) Start() {
 // replaces the SA during dial-up. Authenticated sessions use CarrierProof instead.
 func (s *ServerSession) RestartUnauthenticated() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockAndDeliver()
 	if s.phase == phaseClosed || s.username != "" {
 		return
 	}
@@ -128,7 +136,7 @@ func (s *ServerSession) RestartUnauthenticated() {
 // Close stops owner-managed teardown without re-entering its callback.
 func (s *ServerSession) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockAndDeliver()
 	s.phase = phaseClosed
 	s.lcpRestart.stop()
 	s.ipcpRestart.stop()
@@ -142,7 +150,7 @@ func (s *ServerSession) Receive(frame []byte) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockAndDeliver()
 	if s.phase == phaseClosed {
 		return
 	}
@@ -186,13 +194,34 @@ func (s *ServerSession) failLocked(err error) {
 	s.lcpRestart.stop()
 	s.ipcpRestart.stop()
 	s.authRestart.stop()
-	s.h.Closed(err)
+	s.events = append(s.events, func() { s.h.Closed(err) })
+}
+
+// Ordered callbacks run outside mu. Reentrant Receive/Close can append events
+// without deadlocking or allowing NetworkUp to overtake NetworkDown.
+func (s *ServerSession) unlockAndDeliver() {
+	if s.dispatchingEvents {
+		s.mu.Unlock()
+		return
+	}
+	s.dispatchingEvents = true
+	for len(s.events) > 0 {
+		event := s.events[0]
+		s.events[0] = nil
+		s.events = s.events[1:]
+		s.mu.Unlock()
+		event()
+		s.mu.Lock()
+	}
+	s.events = nil
+	s.dispatchingEvents = false
+	s.mu.Unlock()
 }
 
 // withLock runs fn with the session locked, for the Restart timer's callback.
 func (s *ServerSession) withLock(fn func()) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockAndDeliver()
 	if s.phase == phaseClosed {
 		return
 	}
@@ -327,7 +356,7 @@ func (s *ServerSession) handleLCPConfigReq(pkt cpPacket) {
 			s.send(ProtocolLCP, cpPacket{Code: codeConfigureAck, ID: pkt.ID, Body: pkt.Body}.marshal())
 			return
 		}
-		s.h.NetworkDown()
+		s.events = append(s.events, s.h.NetworkDown)
 		s.phase = phaseLCP
 		s.lcpLocalOpen, s.lcpRemoteOpen = false, false
 		s.ipcpLocalOpen, s.ipcpRemoteOpen = false, false
@@ -449,13 +478,41 @@ func (s *ServerSession) handleCHAP(payload []byte) {
 		s.failLocked(fmt.Errorf("ppp: authenticator unavailable"))
 		return
 	}
+	allowed := s.cfg.AuthAllowed == nil || s.cfg.AuthAllowed(username)
+	if !allowed {
+		if s.cfg.AuthResult != nil {
+			s.cfg.AuthResult(username, false)
+		}
+		s.send(ProtocolCHAP, cpPacket{Code: chapFailure, ID: pkt.ID, Body: buildFailure(s.authChallenge)}.marshal())
+		s.failLocked(fmt.Errorf("ppp: authentication failed for %q", username))
+		return
+	}
 	password, known := s.cfg.Auth(username)
-	if !known || !verifyResponse(s.authChallenge, peerCh, username, password, ntResp) {
+	if !known {
+		password = "l2tp-dummy-authentication-password"
+	}
+	verified := verifyResponse(s.authChallenge, peerCh, username, password, ntResp)
+	accepted := allowed && known && verified
+	if s.cfg.AuthResult != nil {
+		s.cfg.AuthResult(username, accepted)
+	}
+	if !accepted {
 		s.send(ProtocolCHAP, cpPacket{Code: chapFailure, ID: pkt.ID, Body: buildFailure(s.authChallenge)}.marshal())
 		s.failLocked(fmt.Errorf("ppp: authentication failed for %q", username))
 		return
 	}
 
+	if s.cfg.AssignIP != nil {
+		address, err := s.cfg.AssignIP(username)
+		if err != nil || address.To4() == nil {
+			if err == nil {
+				err = fmt.Errorf("invalid assigned IPv4 address")
+			}
+			s.failLocked(fmt.Errorf("ppp: assign IP: %w", err))
+			return
+		}
+		s.cfg.ClientIP = bytes.Clone(address.To4())
+	}
 	s.username, s.password, s.ntResponse = username, password, ntResp
 	success := buildSuccess(s.authChallenge, peerCh, username, password, ntResp)
 	s.authRestart.stop()
@@ -466,7 +523,7 @@ func (s *ServerSession) handleCHAP(payload []byte) {
 		return
 	}
 
-	s.h.Authenticated(username, password, ntResp)
+	s.events = append(s.events, func() { s.h.Authenticated(username, password, ntResp) })
 	s.phase = phaseIPCP
 	s.sendIPCPConfigReq()
 }
@@ -545,7 +602,7 @@ func (s *ServerSession) handleIPCPConfigReq(pkt cpPacket) {
 			s.send(ProtocolIPCP, cpPacket{Code: codeConfigureAck, ID: pkt.ID, Body: pkt.Body}.marshal())
 			return
 		}
-		s.h.NetworkDown()
+		s.events = append(s.events, s.h.NetworkDown)
 		s.phase = phaseIPCP
 		s.ipcpLocalOpen, s.ipcpRemoteOpen = false, false
 		s.ipcpRestart.stop()
@@ -611,7 +668,8 @@ func (s *ServerSession) maybeIPCPUp() {
 		return
 	}
 	s.phase = phaseUp
-	s.h.NetworkUp(min(s.peerMRU, DefaultMRU))
+	mtu := min(s.peerMRU, DefaultMRU)
+	s.events = append(s.events, func() { s.h.NetworkUp(mtu) })
 }
 
 // ipEq reports whether a 4-byte option value equals an IP address.

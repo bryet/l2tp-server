@@ -41,17 +41,17 @@ func TestAdministrativeCloseIsHealthy(t *testing.T) {
 	}
 }
 
-func TestEmptyInboundRemainsHealthy(t *testing.T) {
+func TestEmptyInboundReportsStartupFailure(t *testing.T) {
 	raw, err := newInbound(context.Background(), nil, log.NewNOPFactory().Logger(), "empty", Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	in := raw.(*Inbound)
-	if err := in.Start(adapter.StartStatePostStart, adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())); err != nil {
-		t.Fatal(err)
+	if err := in.Start(adapter.StartStatePostStart, adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())); err == nil {
+		t.Fatal("empty users silently started")
 	}
-	if in.HealthError() != nil {
-		t.Fatal(in.HealthError())
+	if in.HealthError() == nil {
+		t.Fatal("failed startup reports healthy")
 	}
 	_ = in.Close()
 }

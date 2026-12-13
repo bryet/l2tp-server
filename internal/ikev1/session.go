@@ -238,11 +238,14 @@ type Session struct {
 	exchanges           map[uint32]*Session
 	exchangeExpiry      map[uint32]time.Time
 	lifetimeTimer       *time.Timer
+	lifetimeGeneration  uint64
+	lifetimeNext        time.Time
 	ikeDeadline         time.Time
 	espDeadline         time.Time
 	rekeyAt             time.Time
 	closed              bool
 	rekeying            bool
+	rekeyID             uint32
 	established         bool
 	cfg                 Config
 	logger              *vlog.Logger
@@ -280,9 +283,14 @@ type Session struct {
 	// Dead-peer detection (RFC 3706).
 	dpdSeq  uint32
 	dpdWait chan struct{}
-	// Retained for this control SA's lifetime; never evict and accept old IDs.
-	informationalIDs map[uint32]struct{}
-	peerDPDSeq uint32
+	// Recent IDs are bounded; DPD sequences independently reject old probes.
+	informationalIDs            map[uint32]struct{}
+	informationalOrder          []uint32 // allocated lazily, fixed capacity 4096
+	informationalNext           int
+	informationalRenewRequested bool
+	// Destructive notifications must never become replayable after ring eviction.
+	deleteIDs   map[uint32]struct{}
+	peerDPDSeq  uint32
 	peerDPDSeen bool
 
 	// NAT traversal.
@@ -484,7 +492,10 @@ func (s *Session) dispatch(h header, first uint8, rest []byte) error {
 		if payloads, _, err := parsePayloads(first, rest); err == nil {
 			informational, nerr := s.handleNotifies(payloads)
 			if nerr != nil {
-				return nerr
+				// A plaintext error Notify is not proof of the PSK, regardless of
+				// its exchange type. Do not let it terminate phase one.
+				s.logger.Warnf("ikev1: unauthenticated notification: %v", nerr)
+				return nil
 			}
 			if informational {
 				return nil

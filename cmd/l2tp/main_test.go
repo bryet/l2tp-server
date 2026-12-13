@@ -9,6 +9,36 @@ import (
 	"testing"
 )
 
+func TestConfigReadSizeAndPermissions(t *testing.T) {
+	for _, mode := range []os.FileMode{0600, 0640, 0644} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(`{}`), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		var warnings bytes.Buffer
+		data, err := readConfig(path, &warnings)
+		if err != nil || string(data) != `{}` {
+			t.Fatal(err)
+		}
+		if (warnings.Len() > 0) != (mode&0077 != 0) {
+			t.Fatalf("wrong permission warning for %o", mode)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "large.json")
+	if err := os.WriteFile(path, make([]byte, maxConfigBytes+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(path, io.Discard); err == nil || !strings.Contains(err.Error(), "4 MiB") {
+		t.Fatal("oversize config accepted")
+	}
+	if _, err := readConfig(t.TempDir(), io.Discard); err == nil {
+		t.Fatal("directory accepted")
+	}
+}
+
 func TestServeHelpAndUsage(t *testing.T) {
 	for _, args := range [][]string{
 		{"-h"},

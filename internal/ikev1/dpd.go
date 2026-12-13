@@ -139,13 +139,44 @@ func (s *Session) handleDPD(h header, first uint8, rest []byte) error {
 	if _, seen := s.informationalIDs[h.messageID]; seen {
 		return nil
 	}
-	if len(s.informationalIDs) >= 4096 {
-		return errors.New("informational replay table full; renew control SA")
-	}
 	if s.informationalIDs == nil {
 		s.informationalIDs = make(map[uint32]struct{})
+		s.informationalOrder = make([]uint32, 4096)
 	}
+	if len(s.informationalIDs) == len(s.informationalOrder) {
+		delete(s.informationalIDs, s.informationalOrder[s.informationalNext])
+	}
+	s.informationalOrder[s.informationalNext] = h.messageID
+	s.informationalNext = (s.informationalNext + 1) % len(s.informationalOrder)
 	s.informationalIDs[h.messageID] = struct{}{}
+	if s.cfg.ManageLifetime && len(s.informationalIDs) >= 3072 && !s.informationalRenewRequested {
+		s.informationalRenewRequested = true
+		go func() {
+			if err := s.RenewIKE(); err != nil {
+				s.mu.Lock()
+				s.informationalRenewRequested = false
+				s.mu.Unlock()
+			}
+		}()
+	}
+	for _, p := range payloads {
+		if p.typ == payloadDelete {
+			if _, seen := s.deleteIDs[h.messageID]; seen {
+				return nil
+			}
+			// Fail closed for further Deletes at capacity, without rejecting DPD.
+			if len(s.deleteIDs) >= 4096 {
+				return errors.New("Delete replay table full; renew control SA")
+			}
+			if s.deleteIDs == nil {
+				s.deleteIDs = make(map[uint32]struct{})
+			}
+			// Remember before side effects: a later malformed Delete in this
+			// same datagram must not make earlier Deletes replayable.
+			s.deleteIDs[h.messageID] = struct{}{}
+			break
+		}
+	}
 	for _, p := range payloads {
 		if p.typ == payloadDelete {
 			if err := s.processDelete(p.body); err != nil {

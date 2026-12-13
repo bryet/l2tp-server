@@ -25,6 +25,7 @@ type Inbound struct {
 	router   adapter.Router
 	logger   log.ContextLogger
 	options  Options
+	budget   *resourceBudget
 	mu       sync.Mutex
 	server   *Server
 	closed   bool
@@ -32,7 +33,7 @@ type Inbound struct {
 }
 
 func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options Options) (adapter.Inbound, error) {
-	return &Inbound{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, router: router, logger: logger, options: options}, nil
+	return &Inbound{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, router: router, logger: logger, options: options, budget: newResourceBudget(options.Limits)}, nil
 }
 
 func (i *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -48,8 +49,15 @@ func (i *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if i.closed {
 		return net.ErrClosed
 	}
-	if i.server != nil || len(i.options.Users) == 0 {
+	if len(i.options.Users) == 0 {
+		i.serveErr = fmt.Errorf("l2tp: at least one user is required")
+		return i.serveErr
+	}
+	if i.server != nil {
 		return nil
+	}
+	if i.budget == nil {
+		i.budget = newResourceBudget(i.options.Limits)
 	}
 	users := make(map[string]string)
 	for _, u := range i.options.Users {
@@ -113,6 +121,11 @@ type sessionHandler struct {
 	inbound   *Inbound
 	user      string
 	address   netip.Addr
+	ctx       context.Context
+	flowMu    sync.Mutex
+	flows     map[*flowLease]struct{}
+	udpFlows  uint32
+	closed    bool
 	icmpMu    sync.Mutex
 	icmpPorts map[tun.Port]*sessionICMPPort
 }
@@ -137,23 +150,54 @@ func (h *sessionHandler) JudgeFlow(network uint8, source, destination netip.Addr
 }
 
 func (h *sessionHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	h.inbound.router.RouteConnectionEx(log.ContextWithNewID(ctx), conn, h.metadata(N.NetworkTCP, source, destination), onClose)
+	lease, err := h.reserveFlow(false, conn.Close, onClose)
+	if err != nil {
+		_ = conn.Close()
+		if onClose != nil {
+			onClose(err)
+		}
+		return
+	}
+	h.inbound.router.RouteConnectionEx(log.ContextWithNewID(ctx), &budgetConn{Conn: conn, lease: lease}, h.metadata(N.NetworkTCP, source, destination), lease.close)
 }
 
 func (h *sessionHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	h.inbound.router.RoutePacketConnectionEx(log.ContextWithNewID(ctx), conn, h.metadata(N.NetworkUDP, source, destination), onClose)
+	lease, err := h.reserveFlow(true, conn.Close, onClose)
+	if err != nil {
+		_ = conn.Close()
+		if onClose != nil {
+			onClose(err)
+		}
+		return
+	}
+	h.inbound.router.RoutePacketConnectionEx(log.ContextWithNewID(ctx), &budgetPacketConn{PacketConn: conn, lease: lease}, h.metadata(N.NetworkUDP, source, destination), lease.close)
 }
 
 func (h *sessionHandler) NewDNSPacket(payload []byte, source, destination M.Socksaddr, writer N.PacketWriter) {
-	h.inbound.router.HijackDNSPacket(log.ContextWithNewID(h.inbound.ctx), payload, writer, h.metadata(N.NetworkUDP, source, destination))
+	if h.ctx == nil || h.ctx.Err() != nil {
+		return
+	}
+	h.inbound.router.HijackDNSPacket(log.ContextWithNewID(h.ctx), payload, writer, h.metadata(N.NetworkUDP, source, destination))
 }
 
 func newSessionDevice(ctx context.Context, i *Inbound, user string, address netip.Addr, gateway netip.Prefix, mtu uint16) (*packetDevice, error) {
+	return buildSessionDevice(ctx, i, user, address, gateway, mtu, tun.NewStack)
+}
+
+func buildSessionDevice(ctx context.Context, i *Inbound, user string, address netip.Addr, gateway netip.Prefix, mtu uint16, factory func(string, tun.StackOptions) (tun.Stack, error)) (*packetDevice, error) {
+	release := i.resourceBudget().reserve(user, true)
+	if release == nil {
+		return nil, fmt.Errorf("l2tp: session resource limit exceeded")
+	}
 	d := newPacketDevice(ctx, mtu)
-	stack, err := tun.NewStack("gvisor", tun.StackOptions{
+	d.release = release
+	h := &sessionHandler{inbound: i, user: user, address: address, ctx: d.ctx}
+	d.handler = h
+	stack, err := factory("gvisor", tun.StackOptions{
 		Context: d.ctx, Tun: d, TunOptions: tun.Options{MTU: uint32(mtu), Inet4Address: []netip.Prefix{gateway}},
 		UDPTimeout: 5 * time.Minute, ICMPTimeout: time.Second,
-		Handler: &sessionHandler{inbound: i, user: user, address: address}, Logger: i.logger,
+		UDPNATMax: i.resourceBudget().limits.UDPNATPerSession,
+		Handler:   h, Logger: i.logger,
 	})
 	if err != nil {
 		d.Close()

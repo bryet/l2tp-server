@@ -160,6 +160,9 @@ func TestSharedSAHasIndependentTunnelAndCallAddresses(t *testing.T) {
 	for i := range 3 {
 		control := newConcurrentControl(t, s, p, policy, uint16(41000+i), uint16(10+i))
 		startConcurrentCall(control, 1)
+		if _, err := control.calls[1].assignIP(fmt.Sprintf("user-%d", i)); err != nil {
+			t.Fatal(err)
+		}
 		controls = append(controls, control)
 	}
 	if len(s.byTunnel) != 3 || len(s.byIP) != 3 || s.callCount != 3 {
@@ -193,7 +196,7 @@ func TestControlCanUseMatchingAlternateSAButNotDifferentIdentity(t *testing.T) {
 		t.Fatal("unproved matching peer acquired an existing tunnel")
 	}
 	control.mu.Lock()
-	control.provedPeers = map[*serverPeer]bool{other: true} // proof is exercised in carrier_test.go
+	control.provedPeers = map[*serverPeer]map[*serverCall]string{other: {}} // proof is exercised in carrier_test.go
 	control.mu.Unlock()
 	if !control.addCarrier(other, 3, policy, true) {
 		t.Fatal("proved alternate SA rejected")
@@ -221,12 +224,15 @@ func Test254CallsKeepIndependentAddresses(t *testing.T) {
 	control := newConcurrentControl(t, s, p, policy, 41000, 10)
 	for i := 1; i <= 254; i++ {
 		startConcurrentCall(control, uint16(i))
+		if _, err := control.calls[uint16(i)].assignIP(fmt.Sprintf("user-%d", i)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if s.callCount != 254 || len(s.byIP) != 254 {
 		t.Fatalf("call/address capacity: %d/%d", s.callCount, len(s.byIP))
 	}
 	for _, call := range control.calls {
-		if s.byIP[binary.BigEndian.Uint32(call.address.To4())] != call {
+		if s.byIP[binary.BigEndian.Uint32(call.address.AsSlice())] != call {
 			t.Fatal("address index crossed calls")
 		}
 	}

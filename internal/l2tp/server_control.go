@@ -60,7 +60,9 @@ type serverControl struct {
 	carrierTimer     *time.Timer
 	carrierLostAt    time.Time
 	carrierWarnAt    time.Time
-	provedPeers      map[*serverPeer]bool
+	provedPeers      map[*serverPeer]map[*serverCall]string
+	authRevision     uint64
+	authorizedPeers  map[*serverPeer]uint64
 }
 
 func policyMatchesControl(policy ikev1.TransportPolicy, key controlKey) bool {
@@ -86,6 +88,22 @@ func (s *Server) routeL2TP(p *serverPeer, spi uint32, identity peerIdentity, pol
 		}
 		peerID, _ = findUint16(avps, avpAssignedTunnelID)
 		initial = true
+	}
+	if !initial {
+		s.mu.RLock()
+		select {
+		case <-s.done:
+			s.mu.RUnlock()
+			return
+		default:
+		}
+		control := s.byTunnel[h.tunnelID]
+		s.mu.RUnlock()
+		if control == nil || control.key.identity != identity || control.key.source != source || control.key.destination != destination || !policyMatchesControl(policy, control.key) {
+			return
+		}
+		control.receiveCarrier(p, spi, policy, h, packet, false)
+		return
 	}
 	s.mu.Lock()
 	select {
@@ -141,6 +159,11 @@ func (s *Server) routeL2TP(p *serverPeer, spi uint32, identity peerIdentity, pol
 		return
 	}
 	s.mu.Unlock()
+	control.receiveCarrier(p, spi, policy, h, packet, created)
+}
+
+func (control *serverControl) receiveCarrier(p *serverPeer, spi uint32, policy ikev1.TransportPolicy, h header, packet []byte, created bool) {
+	s := control.srv
 	if !control.addCarrier(p, spi, policy, true) {
 		if created {
 			s.removeControl(control, errors.New("l2tp: initial IPsec carrier unavailable"))
@@ -151,7 +174,18 @@ func (s *Server) routeL2TP(p *serverPeer, spi uint32, identity peerIdentity, pol
 	}
 	if created {
 		go control.monitor()
-		s.logger.Printf("l2tp: control tunnel registered cookie=%x SPI=%#x tunnel=%d peer-tunnel=%d UDP=%d->%d", p.cookie, spi, control.tunnel.LocalTunnelID(), peerID, source, destination)
+		s.logger.Printf("l2tp: control tunnel registered cookie=%x SPI=%#x tunnel=%d peer-tunnel=%d UDP=%d->%d", p.cookie, spi, control.tunnel.LocalTunnelID(), control.key.peerTunnel, control.key.source, control.key.destination)
+	}
+	if !h.isControl {
+		control.mu.Lock()
+		if c := control.calls[h.sessionID]; c != nil {
+			c.mu.Lock()
+			if c.username == "" {
+				c.authPeer = p
+			}
+			c.mu.Unlock()
+		}
+		control.mu.Unlock()
 	}
 	control.tunnel.HandleInbound(packet)
 }
@@ -162,10 +196,39 @@ func (t *serverControl) addCarrier(p *serverPeer, spi uint32, policy ikev1.Trans
 	return t.addCarrierLocked(p, spi, policy, observed)
 }
 
+func (t *serverControl) peerAuthorizedLocked(p *serverPeer) bool {
+	if rev, ok := t.authorizedPeers[p]; ok && rev == t.authRevision {
+		return true
+	}
+	proved, known := t.provedPeers[p]
+	if p != t.key.owner && !known {
+		return false
+	}
+	for _, c := range t.calls {
+		c.mu.Lock()
+		user, closed, authPeer := c.username, c.closed || c.draining, c.authPeer
+		c.mu.Unlock()
+		if closed || user == "" {
+			continue
+		}
+		if authPeer == p || authPeer == nil && p == t.key.owner {
+			continue
+		}
+		if proved[c] != user {
+			return false
+		}
+	}
+	if t.authorizedPeers == nil {
+		t.authorizedPeers = make(map[*serverPeer]uint64)
+	}
+	t.authorizedPeers[p] = t.authRevision
+	return true
+}
+
 func (t *serverControl) addCarrierLocked(p *serverPeer, spi uint32, policy ikev1.TransportPolicy, observed bool) bool {
 	// A new peer must first prove the original PPP account on its own SA.
 	// Shared PSK, matching identity and a guessed Tunnel ID are insufficient.
-	if t.closed || (p != t.key.owner && !t.provedPeers[p]) || !policyMatchesControl(policy, t.key) {
+	if t.closed || !t.peerAuthorizedLocked(p) || !policyMatchesControl(policy, t.key) {
 		return false
 	}
 	// Proactive Quick Mode updates are accepted only from previously bound peers.
@@ -211,29 +274,31 @@ func (t *serverControl) addCarrierLocked(p *serverPeer, spi uint32, policy ikev1
 	return true
 }
 
-func (t *serverControl) carrierLocked() (carrierKey, timedSA, *net.UDPAddr, bool) {
-	keys := make([]carrierKey, 0, len(t.carriers)+1)
-	keys = append(keys, t.current)
-	for key := range t.carriers {
-		if key != t.current {
-			keys = append(keys, key)
-		}
+func (t *serverControl) carrierEntryLocked(key carrierKey) (timedSA, *net.UDPAddr, bool) {
+	if key.peer == nil || !t.carriers[key] || !t.peerAuthorizedLocked(key.peer) {
+		return timedSA{}, nil, false
 	}
-	for _, key := range keys {
-		if key.peer == nil || !t.carriers[key] {
-			continue
-		}
-		key.peer.mu.Lock()
-		entry, ok := key.peer.sas[key.spi]
-		closed := key.peer.closed
-		to := cloneUDPAddr(key.peer.nattAddr)
-		identity := key.peer.identity
-		key.peer.mu.Unlock()
-		if !closed && ok && identity == t.key.identity && time.Now().Before(entry.expires) && policyMatchesControl(entry.transport, t.key) {
+	key.peer.mu.Lock()
+	entry, ok := key.peer.sas[key.spi]
+	closed, identity := key.peer.closed, key.peer.identity
+	// Stored endpoints are immutable and replaced, never mutated.
+	to := key.peer.nattAddr
+	key.peer.mu.Unlock()
+	if !closed && ok && identity == t.key.identity && time.Now().Before(entry.expires) && policyMatchesControl(entry.transport, t.key) {
+		return entry, to, true
+	}
+	delete(t.carriers, key)
+	return timedSA{}, nil, false
+}
+func (t *serverControl) carrierLocked() (carrierKey, timedSA, *net.UDPAddr, bool) {
+	if entry, to, ok := t.carrierEntryLocked(t.current); ok {
+		return t.current, entry, to, true
+	}
+	for key := range t.carriers {
+		if entry, to, ok := t.carrierEntryLocked(key); ok {
 			t.current = key
 			return key, entry, to, true
 		}
-		delete(t.carriers, key)
 	}
 	return carrierKey{}, timedSA{}, nil, false
 }
@@ -254,7 +319,7 @@ func (t *serverControl) sendL2TP(packet []byte) error {
 	if entry.sa.NeedsRekey() && key.peer.ike != nil {
 		key.peer.ike.RequestRekey()
 	}
-	out, err := entry.sa.Encapsulate(wrapUDP(packet, t.key.destination, t.key.source), ipProtoUDP)
+	out, err := encapsulateL2TP(entry.sa, packet, t.key.destination, t.key.source)
 	if err != nil {
 		return err
 	}
@@ -270,6 +335,7 @@ func (t *serverControl) detachCarrier(p *serverPeer, err error) {
 	}
 	delete(t.peerHistory, p)
 	delete(t.provedPeers, p)
+	delete(t.authorizedPeers, p)
 	_, _, _, ok := t.carrierLocked()
 	t.mu.Unlock()
 	if !ok {

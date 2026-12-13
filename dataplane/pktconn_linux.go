@@ -35,6 +35,7 @@ package dataplane
 // one would be the very denial of service that gate exists to prevent.
 
 import (
+	"container/list"
 	"net"
 	"net/netip"
 	"sync"
@@ -64,8 +65,9 @@ type PacketConn struct {
 	// selecting the IPV6_PKTINFO family for source pinning; false for IPv4.
 	v6 bool
 
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	locals map[netip.AddrPort]localEntry
+	lru    list.List
 	lastGC time.Time
 	now    func() time.Time
 
@@ -79,8 +81,9 @@ type PacketConn struct {
 }
 
 type localEntry struct {
-	addr netip.Addr
-	seen time.Time
+	addr    netip.Addr
+	seen    time.Time
+	element *list.Element
 }
 
 // NewPacketConn wraps a UDP socket.
@@ -305,11 +308,28 @@ func (p *PacketConn) remember(from *net.UDPAddr, local netip.Addr) {
 		return
 	}
 
+	now := p.now()
+	p.mu.RLock()
+	e, exists := p.locals[ap]
+	fresh := exists && e.addr == local && now.Sub(e.seen) < peerAddrIdle/2
+	p.mu.RUnlock()
+	if fresh {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := p.now()
 	p.gc(now)
-	p.locals[ap] = localEntry{addr: local, seen: now}
+	e, exists = p.locals[ap]
+	if exists {
+		e.addr, e.seen = local, now
+		p.lru.MoveToFront(e.element)
+	} else {
+		if len(p.locals) >= peerAddrMax {
+			p.evictOldest()
+		}
+		e = localEntry{addr: local, seen: now, element: p.lru.PushFront(ap)}
+	}
+	p.locals[ap] = e
 }
 
 func (p *PacketConn) lookup(to *net.UDPAddr) (netip.Addr, bool) {
@@ -318,34 +338,42 @@ func (p *PacketConn) lookup(to *net.UDPAddr) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 
+	// A successful reply lookup is an actual use and refreshes recency. Only
+	// remember's unchanged-address path avoids an exclusive lock.
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.locals[ap]
+	if ok {
+		now := p.now()
+		if now.Sub(e.seen) > peerAddrIdle {
+			delete(p.locals, ap)
+			p.lru.Remove(e.element)
+			return netip.Addr{}, false
+		}
+		e.seen = now
+		p.locals[ap] = e
+		p.lru.MoveToFront(e.element)
+	}
 	return e.addr, ok
 }
 
 // gc bounds the association table. Caller holds p.mu.
+func (p *PacketConn) evictOldest() {
+	if e := p.lru.Back(); e != nil {
+		delete(p.locals, e.Value.(netip.AddrPort))
+		p.lru.Remove(e)
+	}
+}
 func (p *PacketConn) gc(now time.Time) {
-	// Size is checked every call, because a flood can outrun the timer between
-	// sweeps and the point of this table is not to become the leak that the
-	// admission gate exists to prevent.
-	overSize := len(p.locals) > peerAddrMax
-	if !overSize && now.Sub(p.lastGC) < peerAddrIdle {
+	if now.Sub(p.lastGC) < peerAddrIdle {
 		return
 	}
 	p.lastGC = now
-
-	for ap, e := range p.locals {
-		if now.Sub(e.seen) > peerAddrIdle {
-			delete(p.locals, ap)
+	for e := p.lru.Back(); e != nil; e = p.lru.Back() {
+		if now.Sub(p.locals[e.Value.(netip.AddrPort)].seen) <= peerAddrIdle {
+			break
 		}
-	}
-	// If idle eviction was not enough, entries are arriving faster than they
-	// age out. Dropping the table is safe: every entry is a cache that the next
-	// datagram from that peer re-establishes, and the behaviour while it is
-	// empty is exactly what this wrapper replaces.
-	if len(p.locals) > peerAddrMax {
-		p.locals = map[netip.AddrPort]localEntry{}
+		p.evictOldest()
 	}
 }
 

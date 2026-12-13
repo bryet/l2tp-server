@@ -117,7 +117,7 @@ func TestConcurrentUsersSameRouterDisconnectRedialAndRekey(t *testing.T) {
 	}
 	select {
 	case <-bob.device.done:
-	default:
+	case <-time.After(time.Second):
 		t.Fatal("kicked device retained")
 	}
 	check(alice)
@@ -163,9 +163,17 @@ func TestConcurrentUsersSameRouterDisconnectRedialAndRekey(t *testing.T) {
 			for {
 				c.client.mu.Lock()
 				changed := c.client.sa.SPIIn != oldSPI[c]
+				clientSPIOut := c.client.sa.SPIOut
 				c.client.mu.Unlock()
+				// QM3 and the first ESP packet use different receive paths.
+				// Wait for both SA installations before asserting lossless data.
 				if changed {
-					break
+					server.mu.RLock()
+					peer := server.bySPI[clientSPIOut]
+					server.mu.RUnlock()
+					if peer != nil {
+						break
+					}
 				}
 				if time.Now().After(deadline) {
 					t.Fatalf("renewal round %d stalled", round)

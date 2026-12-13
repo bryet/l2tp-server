@@ -235,14 +235,6 @@ func (s *SA) Decapsulate(pkt []byte) (inner []byte, nextHeader uint8, err error)
 		return nil, 0, err
 	}
 
-	// Anti-replay check only after integrity passes (RFC 4303 3.4.3).
-	s.mu.Lock()
-	replayed := s.window.check(seq)
-	s.mu.Unlock()
-	if replayed {
-		return nil, 0, errReplayed
-	}
-
 	// Strip trailer: last octet next-header, previous octet pad length.
 	if len(plaintext) < 2 {
 		return nil, 0, errShortTrailer

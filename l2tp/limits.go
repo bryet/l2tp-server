@@ -10,24 +10,34 @@ import (
 // outbound allocations can exceed the reserved estimates. Use a cgroup memory
 // limit for a process-wide hard limit.
 type ResourceLimits struct {
-	Sessions int `json:"sessions,omitempty"`
-	Connections int `json:"connections,omitempty"`
-	ConnectionsPerUser int `json:"connections_per_user,omitempty"`
-	UDPNATPerSession uint32 `json:"udp_nat_per_session,omitempty"`
-	MemoryBytes int64 `json:"memory_bytes,omitempty"`
+	Sessions           int    `json:"sessions,omitempty"`
+	Connections        int    `json:"connections,omitempty"`
+	ConnectionsPerUser int    `json:"connections_per_user,omitempty"`
+	UDPNATPerSession   uint32 `json:"udp_nat_per_session,omitempty"`
+	MemoryBytes        int64  `json:"memory_bytes,omitempty"`
 }
 
 const (
 	stackReservation int64 = 1 << 20
-	flowReservation int64 = 256 << 10
+	flowReservation  int64 = 256 << 10
 )
 
 func (l ResourceLimits) withDefaults() ResourceLimits {
-	if l.Sessions == 0 { l.Sessions = 128 }
-	if l.Connections == 0 { l.Connections = 4096 }
-	if l.ConnectionsPerUser == 0 { l.ConnectionsPerUser = 256 }
-	if l.UDPNATPerSession == 0 { l.UDPNATPerSession = 256 }
-	if l.MemoryBytes == 0 { l.MemoryBytes = 256 << 20 }
+	if l.Sessions == 0 {
+		l.Sessions = 128
+	}
+	if l.Connections == 0 {
+		l.Connections = 4096
+	}
+	if l.ConnectionsPerUser == 0 {
+		l.ConnectionsPerUser = min(256, l.Connections)
+	}
+	if l.UDPNATPerSession == 0 {
+		l.UDPNATPerSession = 256
+	}
+	if l.MemoryBytes == 0 {
+		l.MemoryBytes = 256 << 20
+	}
 	return l
 }
 func (l ResourceLimits) validate() error {
@@ -41,11 +51,11 @@ func (l ResourceLimits) validate() error {
 }
 
 type resourceBudget struct {
-	mu sync.Mutex
-	limits ResourceLimits
+	mu              sync.Mutex
+	limits          ResourceLimits
 	sessions, flows int
-	memory int64
-	users map[string]int
+	memory          int64
+	users           map[string]int
 }
 
 func newResourceBudget(l ResourceLimits) *resourceBudget {
@@ -56,26 +66,42 @@ func newResourceBudget(l ResourceLimits) *resourceBudget {
 func (b *resourceBudget) reserve(user string, stack bool) func() {
 	b.mu.Lock()
 	cost := flowReservation
-	if stack { cost = stackReservation }
+	if stack {
+		cost = stackReservation
+	}
 	full := cost > b.limits.MemoryBytes-b.memory
 	if stack {
 		full = full || b.sessions >= b.limits.Sessions
 	} else {
 		full = full || b.flows >= b.limits.Connections || b.users[user] >= b.limits.ConnectionsPerUser
 	}
-	if full { b.mu.Unlock(); return nil }
+	if full {
+		b.mu.Unlock()
+		return nil
+	}
 	b.memory += cost
-	if stack { b.sessions++ } else { b.flows++; b.users[user]++ }
+	if stack {
+		b.sessions++
+	} else {
+		b.flows++
+		b.users[user]++
+	}
 	b.mu.Unlock()
 	var once sync.Once
-	return func() { once.Do(func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.memory -= cost
-		if stack { b.sessions-- } else {
-			b.flows--
-			b.users[user]--
-			if b.users[user] == 0 { delete(b.users, user) }
-		}
-	}) }
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.memory -= cost
+			if stack {
+				b.sessions--
+			} else {
+				b.flows--
+				b.users[user]--
+				if b.users[user] == 0 {
+					delete(b.users, user)
+				}
+			}
+		})
+	}
 }

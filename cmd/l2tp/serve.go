@@ -44,8 +44,41 @@ func runServe(args []string, output io.Writer) error {
 	return serve(ctx, reload, path, output)
 }
 
+const maxConfigBytes = 4 << 20
+
+// Read through the opened descriptor and cap the read as well as Stat, so file
+// growth between validation and reading cannot bypass the size limit.
+func readConfig(path string, warnings io.Writer) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("l2tp: config must be a regular file")
+	}
+	if info.Size() > maxConfigBytes {
+		return nil, errors.New("l2tp: config exceeds 4 MiB size limit")
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		fmt.Fprintf(warnings, "l2tp: security warning: config %q permissions %04o expose credentials; set permissions to 0600\n", path, info.Mode().Perm())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfigBytes {
+		return nil, errors.New("l2tp: config exceeds 4 MiB size limit")
+	}
+	return data, nil
+}
+
 func serve(ctx context.Context, reload <-chan os.Signal, path string, output io.Writer) (err error) {
-	config, err := os.ReadFile(path)
+	config, err := readConfig(path, output)
 	if err != nil {
 		return err
 	}
@@ -76,7 +109,7 @@ func serve(ctx context.Context, reload <-chan os.Signal, path string, output io.
 }
 
 func reloadPolicy(core *runtime.Core, path string) error {
-	config, err := os.ReadFile(path)
+	config, err := readConfig(path, os.Stderr)
 	if err != nil {
 		return err
 	}

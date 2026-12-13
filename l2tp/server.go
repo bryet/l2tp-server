@@ -181,7 +181,17 @@ func listenServerUDP(ip net.IP, port int) (*net.UDPConn, error) {
 	if ip != nil && ip.To4() == nil {
 		network = "udp6"
 	}
-	return net.ListenUDP(network, &net.UDPAddr{IP: ip, Port: port})
+	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: ip, Port: port})
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetReadBuffer(4 << 20); err != nil {
+		slog.Warn("l2tp: UDP read buffer tuning failed", "error", err)
+	}
+	if err := conn.SetWriteBuffer(4 << 20); err != nil {
+		slog.Warn("l2tp: UDP write buffer tuning failed", "error", err)
+	}
+	return conn, nil
 }
 
 // ListenAndServe serves clients until Close. It blocks.

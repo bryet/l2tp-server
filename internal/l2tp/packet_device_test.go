@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -32,7 +33,7 @@ func TestSessionPacketAdmission(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			device := &testSessionDevice{}
-			p := &serverCall{address: address, ready: tc.ready, closed: tc.closed, device: device, control: &serverControl{srv: &Server{}, tunnel: NewTunnel(RoleLNS, nil, nil)}}
+			p := &serverCall{address: netip.MustParseAddr(address.String()), ready: tc.ready, closed: tc.closed, device: device, control: &serverControl{srv: &Server{}, tunnel: NewTunnel(RoleLNS, nil, nil)}}
 			data := append([]byte(nil), packet...)
 			if tc.spoof {
 				data[15]++
@@ -49,7 +50,7 @@ func TestTunnelSourceNATDiagnosticIsBounded(t *testing.T) {
 	var logs bytes.Buffer
 	address := net.IPv4(10, 20, 0, 2)
 	device := &testSessionDevice{}
-	p := &serverCall{address: address, ready: true, device: device,
+	p := &serverCall{address: netip.MustParseAddr(address.String()), ready: true, device: device,
 		control: &serverControl{srv: &Server{logger: vlog.Text(&logs)}, tunnel: NewTunnel(RoleLNS, nil, nil)}}
 	packet := make([]byte, 20)
 	packet[0], packet[3], packet[9] = 0x45, 20, 6

@@ -13,6 +13,9 @@ import (
 )
 
 func (h *sessionHandler) judgeICMP(source, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if h.ctx != nil && h.ctx.Err() != nil {
+		return tun.FlowVerdict{Action: tun.ActionDrop}
+	}
 	// The stack uses the echo identifier as a flow selector, not a network port.
 	metadata := h.metadata(N.NetworkICMP, M.Socksaddr{Addr: source.Addr()}, M.Socksaddr{Addr: destination.Addr()})
 	result := h.inbound.router.PreMatch(metadata, firstPacket)
@@ -36,6 +39,10 @@ func (h *sessionHandler) judgeICMP(source, destination netip.AddrPort, firstPack
 		// Cache one wrapper per session/outbound so sing-tun can reuse its NAT
 		// and detach the return path on device close without touching other users.
 		h.icmpMu.Lock()
+		if h.ctx != nil && h.ctx.Err() != nil {
+			h.icmpMu.Unlock()
+			return tun.FlowVerdict{Action: tun.ActionDrop}
+		}
 		if h.icmpPorts == nil {
 			h.icmpPorts = make(map[tun.Port]*sessionICMPPort)
 		}

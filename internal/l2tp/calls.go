@@ -42,22 +42,25 @@ func NewServerTunnel(send func([]byte) error, h CallHandler) *Tunnel {
 
 func (t *Tunnel) SendCallPPP(id uint16, frame []byte) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	call := t.calls[id]
 	if t.state != stateEstablished || t.controlOverflow || call == nil || !call.up || call.closed {
+		t.mu.Unlock()
 		return fmt.Errorf("l2tp: call %d is not up", id)
 	}
 	tid := uint16(t.peerTunnelID.Load())
+	var out []byte
 	if !call.sequenceData {
-		return t.send(marshalData(tid, call.peerID, frame))
+		out = marshalData(tid, call.peerID, frame)
+	} else {
+		out = make([]byte, 10+len(frame))
+		out[0], out[1] = flagSeq, protocolVersion
+		binary.BigEndian.PutUint16(out[2:], tid)
+		binary.BigEndian.PutUint16(out[4:], call.peerID)
+		binary.BigEndian.PutUint16(out[6:], call.dataNS)
+		call.dataNS++
+		copy(out[10:], frame)
 	}
-	out := make([]byte, 10+len(frame))
-	out[0], out[1] = flagSeq, protocolVersion
-	binary.BigEndian.PutUint16(out[2:], tid)
-	binary.BigEndian.PutUint16(out[4:], call.peerID)
-	binary.BigEndian.PutUint16(out[6:], call.dataNS)
-	call.dataNS++
-	copy(out[10:], frame)
+	t.mu.Unlock()
 	return t.send(out)
 }
 

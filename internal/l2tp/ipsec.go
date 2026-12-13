@@ -2,6 +2,8 @@ package l2tp
 
 import (
 	"encoding/binary"
+	"fmt"
+	"sync"
 	"time"
 
 	"example.com/l2tp-server/internal/esp"
@@ -61,6 +63,34 @@ func newESPSA(r ikev1.Result) *esp.SA {
 			IntegKey:  r.InIntegKey,
 		},
 	}
+}
+
+var transportPool = sync.Pool{New: func() any { b := make([]byte, 0, 2048); return &b }}
+
+// The UDP segment is scratch, consumed synchronously by Encapsulate. The ESP
+// result owns its storage and may outlive the pool lease.
+func encapsulateL2TP(sa *esp.SA, packet []byte, source, destination uint16) ([]byte, error) {
+	if len(packet) > 65535-udpHeaderLen {
+		return nil, fmt.Errorf("l2tp: UDP segment too large")
+	}
+	bp := transportPool.Get().(*[]byte)
+	b := *bp
+	length := udpHeaderLen + len(packet)
+	if cap(b) < length {
+		b = make([]byte, length)
+	} else {
+		b = b[:length]
+	}
+	binary.BigEndian.PutUint16(b, source)
+	binary.BigEndian.PutUint16(b[2:], destination)
+	binary.BigEndian.PutUint16(b[4:], uint16(length))
+	b[6], b[7] = 0, 0
+	copy(b[udpHeaderLen:], packet)
+	out, err := sa.Encapsulate(b, ipProtoUDP)
+	clear(b)
+	*bp = b[:0]
+	transportPool.Put(bp)
+	return out, err
 }
 
 // wrapUDP prepends the inner UDP header to an L2TP datagram, producing the

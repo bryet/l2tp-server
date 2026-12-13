@@ -46,6 +46,7 @@ func TestSharedControlAuthenticatesIndependentPPPUsersAndRedials(t *testing.T) {
 				} else if client := clients[h.sessionID]; client != nil {
 					client.Receive(h.payload)
 				}
+			case <-time.After(time.Millisecond):
 			case <-deadline.C:
 				t.Fatal("shared-control PPP exchange stalled")
 			}
@@ -70,7 +71,23 @@ func TestSharedControlAuthenticatesIndependentPPPUsersAndRedials(t *testing.T) {
 		control.tunnel.HandleInbound(marshalControl(control.tunnel.localTunnelID, id, ns, control.tunnel.sentNS, callConnected()))
 		ns++
 		client.Start()
-		pump(func() bool { return handler.up || handler.err != nil })
+		pump(func() bool {
+			if handler.up {
+				for _, call := range control.calls {
+					if call.id != id {
+						continue
+					}
+					call.mu.Lock()
+					ready := call.ready
+					call.mu.Unlock()
+					if !ready {
+						time.Sleep(time.Millisecond)
+						return false
+					}
+				}
+			}
+			return handler.up || handler.err != nil
+		})
 		if handler.err != nil {
 			t.Fatal(handler.err)
 		}
@@ -213,6 +230,12 @@ func TestSamePeerRekeyPreservesSharedCallsAndRejectsUnobservedSiblingSA(t *testi
 	startConcurrentCall(control, 1)
 	startConcurrentCall(control, 2)
 	first, second := control.calls[1], control.calls[2]
+	if _, err := first.assignIP("alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.assignIP("bob"); err != nil {
+		t.Fatal(err)
+	}
 	// Establishment on an unrelated matching peer is not proof of renewal.
 	q := &serverPeer{srv: s, cookie: [8]byte{2}, addr: cloneUDPAddr(p.addr), nattAddr: cloneUDPAddr(p.nattAddr), done: make(chan struct{}), controls: map[*serverControl]bool{}}
 	s.byCookie[q.cookie] = q
@@ -236,7 +259,7 @@ func TestSamePeerRekeyPreservesSharedCallsAndRejectsUnobservedSiblingSA(t *testi
 		t.Fatal("unproved replacement accepted")
 	}
 	control.mu.Lock()
-	control.provedPeers = map[*serverPeer]bool{q: true}
+	control.provedPeers = map[*serverPeer]map[*serverCall]string{q: {first: "alice", second: "bob"}}
 	control.mu.Unlock()
 	if !control.addCarrier(q, 3, policy, true) {
 		t.Fatal("proved renewal rejected")
@@ -249,7 +272,7 @@ func TestSamePeerRekeyPreservesSharedCallsAndRejectsUnobservedSiblingSA(t *testi
 	if control.closed || control.current.peer != q {
 		t.Fatal("retiring old crypto peer lost authenticated replacement")
 	}
-	if s.byIP[binary.BigEndian.Uint32(first.address.To4())] != first {
+	if s.byIP[binary.BigEndian.Uint32(first.address.AsSlice())] != first {
 		t.Fatal("renewal changed user address ownership")
 	}
 }
