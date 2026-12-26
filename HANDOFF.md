@@ -1,34 +1,31 @@
 # l2tp-server 会话交接
 
-2026-12-26，触发原因为**自动交接，达到 80 次模型调用**。交接时实测 80 次，最近一次请求共 159551 tokens。本地 main 在交接前位于 de9978f，最新用户指令为“继续测试”。已完成固件测试、长间隔复核及两种模式的服务端回归。前一份交接可用 `git show de9978f:HANDOFF.md` 查看。
+2026-12-26，已按上一轮交接完成同一控制隧道下两个已认证账号的跨 peer 切换补测。接手时 main 位于 33044f3，工作区干净。原固件交接可用 `git show 33044f3:HANDOFF.md` 查看。本轮新增服务端隔离测试，没有再次启动爱快虚拟机。
 
 ## 当前总目标与验收标准
 
-使用爱快官方 x86 固件在隔离网络验证同一 WAN 下多账号拨号、只断 B 重拨、SA 更新和跨 peer 重挑战，核对原会话与逐线回包，区分通过、未触发和证据不足。
+在同一 WAN 多账号拨号、单线重拨、SA 更新与跨 peer 切换中验证原会话归属和逐线收发，共享控制隧道须在全部已认证账号通过重挑战后才能交给新 peer，固件结论须有客户端与服务端可关联的实测证据。
 
 ## 已完成改动清单
 
-- 新增 `doc/ikuai-3.7.14.md`，记录固件来源、版本、拓扑、逐线业务、双端时序、证据和限制。更新 `HANDOFF.md`。没有修改 Go 服务代码、发布工作流或原校验包。
-- 忽略目录中的 `bin/ikuai-3.7.14-qemu.zip` 含报告、脱敏事件、管理操作、连接统计、逐次回显及 SHA256SUMS.txt。原包为 `bin/accept-a1cb5b0f/l2tp-server-linux-arm64.tar.gz`。此前 Linux 对照保留在 `bin/ikuai-a1cb5b0f/`。
-- QEMU 10.2.1 TCG 使用独立虚拟磁盘和两块 e1000。虚拟机、浏览器、隔离网络和测试服务已停止。原始凭据、配置、未脱敏日志、固件及临时测试构建均不加入仓库。
-- 新增 [切换补测](doc/ikuai-3.7.14-repeat.md)，附 12 项测试清单、两种执行模式的随机种子和 6 次长间隔明细。忽略目录内的 bin/ikuai-3.7.14-repeat.zip 合并了原始脱敏表及此次补测结果。
+- [双账号共享隧道补测](doc/l2tp-shared-carrier.md) 记录三种删除时序、两种验证顺序、重试、超时和原 TCP 连接回显。`doc/testing.md` 增加报告入口。更新 `HANDOFF.md`。仓库内 Go 源码、既有固件报告、校验包及发布流程未改动。
+- 在 `git archive 33044f3` 的临时副本给 `internal/l2tp` 加入 `shared_carrier_acceptance_test.go` 和 `shared_carrier_tcp_test.go`。复用 `carrier_test.go`、`shared_call_test.go` 的测试设施，走 `serverPeer.handleESP`、`serverControl.receiveCandidate`、`commitCandidate` 和 `serverPeer.DeleteESP`。账号、密码和测试密钥仅供隔离环境使用。
+- 忽略目录中的 `bin/l2tp-shared-carrier.zip` 含测试源码、复测脚本、8 份最终输出、统计、报告和清单。原固件报告见 [多拨验收](doc/ikuai-3.7.14.md) 和 [切换补测](doc/ikuai-3.7.14-repeat.md)，原证据包 `bin/ikuai-3.7.14-qemu.zip`、`bin/ikuai-3.7.14-repeat.zip` 保留不变。
 
 ## 已运行验证与真实结果
 
-- 七个包 `sha256sum -c SHA256SUMS.txt` 均通过。爱快免费版 3.7.14 x64 Build202408011011 实际启动并完成管理操作。原 ARM64 校验包九条 TCP 连接共 5828 次正确回显，主动停用的 B 原连接读超时，其他连接由探测端主动结束。B 停用状态确认至请求重拨期间 A、C 原连接分别回显 32、33 次，旧 B 清理后各再完成 558 次。最长相邻成功回包间隔 2.32 秒。
-- 记录到同一 peer 更新和带账号的跨 peer 重挑战成功。批量启用后三条线都成功，PPP 上线时间相隔 12 秒和 14 秒。单线缩短寿命的临时构建完成 Quick Mode 和 IKE 主动续期，原连接回显 1004 次。停线请求后另一次续期出现 `ikev1: exchange timed out`，等待 MM2。未将停线后的超时算作在线续期成功。
-- 脱敏表逐连接校验 6832 条回显记录，ZIP 测试和内部 SHA-256 清单通过。未重跑上轮已经通过的完整 Go 测试和竞态测试。
-- 补测使用 unshare --net 和仅启用 lo 的隔离网络。初次竞态编译遇到 go: -race requires cgo 和 C compiler "gcc" not found，在临时目录解包 GCC 15.2 并设置 CGO_ENABLED=1 后恢复。12 项各跑 10 次，普通模式和竞态模式均 120/120 通过。未再次启动固件。复核原包 5819 个相邻间隔，6 次达到 500 毫秒，最长 2321.37 毫秒，均与同隧道候选验证存在整秒重叠，未确认因果关系。
+- 两个原始 ZIP 均通过完整性和清单复核，分别核对 7、10 份文件。原包九条 TCP 连接的 5828 次回显、最长间隔 2321.37 毫秒及加速构建的 1004 次回显均属前次 QEMU 记录。
+- 按 README 标签在临时副本编译 `go test -c` 和 `go test -race -c`，以 `unshare --net` 仅启用 lo。最终 `TestSharedCarrierHandover`、`TestSharedCarrierRetry`、`TestSharedCarrierTimeout` 和 `TestSharedCarrierTCP` 普通、竞态各 323/323 个子测试通过。60 条 TCP 原连接共回显 1260 次，无重连，无竞态报告。普通和竞态模式的 `go vet` 均在 `./internal/l2tp` 通过，未重跑整个仓库测试。
+- A、B 只有一方验证成功时，候选未接管。两方均成功时保留两条 PPP 会话、各自地址和设备。另一方始终不回应时约 20 秒清除候选，旧 SA 可用时两条线继续收发，无可用 SA 时从失去旧 SA 起约 25 秒释放隧道和会话。
+- 初版 TCP 测试遇到 `wrong UDP endpoint or outbound SA`、`expected matching CHAP success` 和 `panic: test timed out after 2m0s`。按实际 SPI 解封后复现同端点 B 的重复 CHAP 挑战与旧 SA 业务交错。修正临时收包器并调整整组超时后复测通过，未修改服务端计时或账号校验。新 ZIP 及内部 21 项 SHA-256 已核对。
 
 ## 未完成事项与下一步第一条指令
 
-1. 复核时执行 `git status --short --branch && cat doc/ikuai-3.7.14.md doc/ikuai-3.7.14-repeat.md`。若本地证据包仍在，可运行 `python3 -m zipfile -t bin/ikuai-3.7.14-repeat.zip`。
-2. 继续扩大验收范围时，优先取得可按 SPI 定位的爱快侧 IPsec 删除事件，分别验证新 peer 验证前、验证后删除旧 SA。当前固件的外网拨号与系统日志缺少该信息。共享控制隧道多账号、严格同时协商、默认时长续期和实际公网 NAT 仍未证实。
-3. 若客户端仍不能提供按 SPI 关联的删除事件，下一项可先在临时副本中补测同一控制隧道两个已认证账号共同跨 peer 切换，分别检查仅一个账号完成验证时不接管、全部通过后保留两个原会话。参考 `internal/l2tp/carrier_test.go` 和 `internal/l2tp/shared_call_test.go`。不要把服务端构造的时序算成固件实测。
+1. 若有新的爱快侧日志，先执行 `git status --short --branch && cat doc/usage/l2tp.md`，再按同一组隧道、peer、双向 SPI 代号和已对齐的时钟，将客户端删除事件与服务端候选、验证、原连接逐次回包进行比对。先确认两端的 SPI 方向对应。原证据包无法单独判定客户端删除时序。
+2. 有新证据时分别核验旧 SA 在新 peer 验证前、验证后删除，并确认原隧道当时是否还有其他可用 SA。既有爱快 3.7.14 的 9 次拨号均为独立隧道，固件侧同隧道双账号、严格同时协商、默认寿命续期和公网 NAT 未证实。没有新的证据时无需重复本轮测试。
+3. 如需复核本轮数据，在仓库根目录执行 `python3 -m zipfile -t bin/l2tp-shared-carrier.zip`。解压到临时目录后按包内 `README.md` 校验、重新统计或复测。测试脚本以 33044f3 为基准，不依赖上一轮临时目录。
 
 ## 关键约束与已排雷结论
 
-- 不在宿主网络直接拨号，不改宿主路由、防火墙或物理磁盘，不向公网开放管理界面。只用独立测试凭据。保留账号所有权验证，不能将 `accounts=0` 计作已认证接管。
-- 官网历史下载入口未连通，通过官方日志确认构建号后从官方固件站获取镜像。报告列出的 SHA-256 是实测值，未取得官方历史摘要。TCG 测试不代表实体机性能。
-- 未推送，未触发 Actions，未创建 Release。远程发布须用户明确授权和版本号。
-- 本轮定向测试临时目录为 `/tmp/ikuai-repeat.qAf82I5q`，含临时工具链和测试记录，可能被系统清理。含批量删除的打包命令被工具拒绝，已去掉删除操作并完成打包及校验，未清理该临时目录。无需依赖该目录读取报告。
+- 仅用独立测试账号和隔离网络。禁止在宿主网络直接拨号，禁止改动宿主路由、防火墙或物理磁盘，不向公网开放管理界面。不得提交原始凭据、配置、报文、未脱敏日志、固件或测试二进制。未推送、未触发 Actions、未创建 Release。
+- 新测试预置 IKE peer、ESP SA 和控制隧道，直接调用 `DeleteESP`，不能算作爱快固件的删除顺序或共同接管实测。原固件包 `router.tsv` 的 133 条事件没有客户端 SPI 删除记录，`server.tsv` 中 8 条活动 SA 删除事件也未标注 SPI。`accounts=0` 不算已认证接管。保留逐账号所有权校验。
