@@ -22,9 +22,6 @@ import (
 // Runs only inside the CI job's isolated network namespace. No default route,
 // host firewall or system DNS is changed. The server itself needs no OS TUN.
 func TestL2TPFullPipeline(t *testing.T) {
-	if raceEnabled {
-		t.Skip("starting a Box trips sing-box NetworkManager races")
-	}
 	if os.Getenv("SUI_L2TP_INTEGRATION") != "1" {
 		t.Skip("requires isolated Linux namespace and /dev/net/tun")
 	}

@@ -2,7 +2,12 @@
 
 ## 服务端
 
-按 [README 中的 `go build` 命令](../../README.md#编译与使用)构建后，复制 [config.example.json](config.example.json) 作为配置；先替换示例地址和凭据，再执行 `./bin/l2tp -config config.json`。如果在 Linux amd64 二进制和配置文件所在目录下，执行 `./l2tp-linux-amd64 -config config.json`。配置使用 sing-box 的运行 JSON，不读取 SQLite 或面板导出中的账号绑定。仅注册 `l2tp` 入站；出站、DNS、路由和 HTTP 客户端仍由 sing-box 处理。
+按 [README](../../README.md#编译与使用) 解压发布包或从源码构建。以 [config.example.json](config.example.json) 为模板，在运行目录创建权限为 `0600` 的 `config.json`。替换示例地址和凭据后，按安装方式启动。
+
+- 在发布包解压出的目录运行 `./l2tp-server -config config.json`。
+- 在源码根目录运行 `./bin/l2tp -config config.json`。
+
+配置使用 sing-box 的运行 JSON，不读取 SQLite 或面板导出中的账号绑定。仅注册 `l2tp` 入站。出站、DNS、路由和 HTTP 客户端由 sing-box 处理。
 
 | 入站字段 | 说明 |
 | --- | --- |
@@ -11,7 +16,7 @@
 | `public_ip` | 客户端到达服务端时使用的具体 IPv4，参与 IKE 身份和流量选择。它不一定是本机绑定地址。 |
 | `psk` | IKEv1 预共享密钥，不能为空。 |
 | `pool` | 规范的私有 IPv4 `/16` 到 `/29` 地址池，默认 `10.20.0.0/24`。第一个可用地址作为网关和交给客户端的 DNS 地址。 |
-| `users` | PPP 账号数组，元素含 `name` 和 `password`。名字不能为空或重复；未配置用户时入站不打开监听。 |
+| `users` | 至少配置一个 PPP 账号，否则启动失败。每项的 `name` 须唯一，按 UTF-8 编码占 1 到 256 字节。`password` 不能为空。 |
 
 放行实际配置的 IKE UDP/500 端口及 UDP/4500；UDP/1701 仅在隧道内。不需安装 strongSwan、xl2tpd、pppd，不需给服务端配置系统 TUN、IP 转发或 NAT。
 

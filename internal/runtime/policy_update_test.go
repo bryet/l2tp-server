@@ -20,9 +20,6 @@ func policyTestConfig(answer, timeout string) []byte {
 
 func policyTestCore(t *testing.T) *Core {
 	t.Helper()
-	if raceEnabled {
-		t.Skip("native NetworkManager startup has an upstream race; policy ownership is covered separately")
-	}
 	c := NewCore()
 	if err := c.Start(policyTestConfig("192.0.2.1", "5s")); err != nil {
 		t.Fatal(err)

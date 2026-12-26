@@ -68,14 +68,14 @@ jobs:
         run: |
           PACKAGE="${BINARY_NAME}-linux-${{ matrix.arch }}"
           mkdir -p "$PACKAGE/doc/usage"
+          cp README.md LICENSE THIRD_PARTY_NOTICES "$PACKAGE/"
+          cp doc/compatibility.md doc/security.md doc/testing.md "$PACKAGE/doc/"
+          cp doc/usage/l2tp.md doc/usage/config.example.json "$PACKAGE/doc/usage/"
 
           go build -trimpath -tags "$BUILD_TAGS" \
             -ldflags "-checklinkname=0 -s -w -buildid= -X main.version=${VERSION}" \
             -o "$PACKAGE/${BINARY_NAME}" ./cmd/l2tp/
 
-          cp README.md LICENSE "$PACKAGE/"
-          cp doc/security.md "$PACKAGE/doc/"
-          cp doc/usage/l2tp.md doc/usage/config.example.json "$PACKAGE/doc/usage/"
           tar -czf "${PACKAGE}.tar.gz" "$PACKAGE"
 
       - name: Upload artifact
