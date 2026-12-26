@@ -29,3 +29,5 @@
 ## 共享控制隧道切换
 
 [同一控制隧道的双账号跨 peer 切换](l2tp-shared-carrier.md) 记录了两个 PPP 账号的重挑战、旧 SA 删除时序和逐线 TCP 回显。该测试使用临时副本与回环网络。固件实测范围见 [爱快 3.7.14 多拨验收](ikuai-3.7.14.md)。
+
+[爱快 3.7.14 QEMU 持续复测](ikuai-3.7.14-qemu-retest.md)补充了恢复隔离虚拟机后的多拨、B 单独重拨和一条双端关联的 Informational Delete 事件。脱敏明细见 `bin/ikuai-3.7.14-qemu-retest.zip`。
