@@ -205,12 +205,11 @@ func (s *Session) respHandleAM1(h header, first uint8, rest []byte) error {
 	}
 	s.idI = append([]byte(nil), id.body...)
 
-	// The group identity travels in the clear precisely so the key it selects is
-	// available before anything is derived from it.
+	// A configured group lookup is authoritative, even if PSK is also set.
 	if s.cfg.PSKFor != nil {
 		psk, found := s.cfg.PSKFor(groupNameOf(s.idI))
-		if !found {
-			return fmt.Errorf("ikev1: no pre-shared key for group %q", groupNameOf(s.idI))
+		if !found || len(psk) == 0 {
+			return fmt.Errorf("%w: no pre-shared key for group", ErrAuth)
 		}
 		s.psk = psk
 	}

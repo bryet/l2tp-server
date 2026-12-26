@@ -156,8 +156,8 @@ type Config struct {
 	// Main Mode uses.
 	GroupName string
 	// PSKFor selects the group's pre-shared key from the identity the initiator
-	// presented (responder, Aggressive Mode). A nil lookup — or one that reports
-	// false — falls back to PSK, so a single-group deployment need not set it.
+	// presented (responder, Aggressive Mode). A nil lookup uses PSK. When set,
+	// the lookup must return a nonempty key and true for the group.
 	PSKFor func(group string) ([]byte, bool)
 	// XAuth enables extended authentication after phase 1. Nil skips it.
 	XAuth *XAuthConfig

@@ -21,6 +21,12 @@ type payload struct {
 	body []byte
 }
 
+// maxPayloads bounds the amount of parser state one datagram can create. The
+// wire format has no count field, so a peer could otherwise fill a maximum-size
+// UDP packet with thousands of four-octet empty payloads and force needless
+// slice growth on every handshake worker.
+const maxPayloads = 256
+
 // payloadChain renders a payload list as a generic-payload chain, wiring each
 // Next Payload field from the following payload's type. It returns the first
 // payload's type (for the header) and the chain bytes. An empty list yields
@@ -110,6 +116,9 @@ func parsePayloads(firstType uint8, chain []byte) (payloads []payload, consumed 
 		if thisType == payloadNonce && (plen < 12 || plen > 260) {
 			return nil, 0, fmt.Errorf("ikev1: nonce length out of range")
 		}
+		if len(payloads) >= maxPayloads {
+			return nil, 0, fmt.Errorf("ikev1: too many payloads")
+		}
 		payloads = append(payloads, payload{typ: thisType, body: rem[4:plen]})
 		consumed += plen
 	}
@@ -168,6 +177,9 @@ func encodeAttrs(attrs []attr) []byte {
 func parseAttrs(b []byte) ([]attr, error) {
 	var out []attr
 	for len(b) > 0 {
+		if len(out) >= maxPayloads {
+			return nil, fmt.Errorf("ikev1: too many attributes")
+		}
 		if len(b) < 2 {
 			return nil, fmt.Errorf("ikev1: truncated attribute")
 		}

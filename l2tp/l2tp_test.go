@@ -2,6 +2,7 @@ package l2tp
 
 import (
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +22,27 @@ func TestConfigValidate(t *testing.T) {
 		if err := c.validate(); err == nil {
 			t.Errorf("%s: expected a validation error", name)
 		}
+	}
+}
+
+func TestMSCHAPUsernameLimit(t *testing.T) {
+	limit := strings.Repeat("é", 128)
+	for _, name := range []string{limit, limit + "x"} {
+		client := Config{Server: "s", PSK: "k", Username: name, Password: "p"}
+		inbound := Options{PublicIP: "192.0.2.1", PSK: "k", Users: []User{{Name: name, Password: "p"}}}
+		wantOK := name == limit
+		if err := client.validate(); (err == nil) != wantOK {
+			t.Errorf("client username of %d bytes: %v", len(name), err)
+		}
+		if err := inbound.validate(); (err == nil) != wantOK {
+			t.Errorf("inbound username of %d bytes: %v", len(name), err)
+		}
+	}
+	// The direct server API must reject the account before checking the
+	// wildcard listener's missing public IP or opening any sockets.
+	cfg := ServerConfig{PSK: "k", Users: map[string]string{limit + "x": "p"}}
+	if _, err := NewServer(cfg); err == nil || !strings.Contains(err.Error(), "username") {
+		t.Fatalf("direct server accepted an oversized username: %v", err)
 	}
 }
 
@@ -59,5 +81,35 @@ func TestNewServerRequiresPSKAndUsers(t *testing.T) {
 	}
 	if _, err := NewServer(ServerConfig{PSK: "k"}); err == nil {
 		t.Error("expected an error for no configured users")
+	}
+}
+
+func TestServerValidationBeforeBind(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*ServerConfig)
+		want   string
+	}{
+		{"password", func(c *ServerConfig) { c.Users["alice"] = "" }, "password"},
+		{"pool", func(c *ServerConfig) { c.Pool = "10.0.0.1/24" }, "pool"},
+		{"listen", func(c *ServerConfig) { c.ListenIP = "not-an-ip" }, "listen"},
+		{"mapped IPv6", func(c *ServerConfig) { c.ListenIP = "::ffff:127.0.0.1" }, "listen"},
+		{"wildcard without public IP", func(c *ServerConfig) { c.ListenIP = "" }, "public_ip"},
+		{"multicast public IP", func(c *ServerConfig) { c.PublicIP = "224.0.0.1" }, "public_ip"},
+		{"negative port", func(c *ServerConfig) { c.Port = -1 }, "invalid listen port"},
+		{"large port", func(c *ServerConfig) { c.Port = 65536 }, "invalid listen port"},
+		{"NAT-T port", func(c *ServerConfig) { c.Port = 4500 }, "NAT-T"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ServerConfig{ListenIP: "127.0.0.1", PSK: "test", Users: map[string]string{"alice": "test"}}
+			tc.change(&cfg)
+			srv, err := NewServer(cfg)
+			if srv != nil {
+				_ = srv.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("NewServer returned %v, want validation error containing %q", err, tc.want)
+			}
+		})
 	}
 }

@@ -356,3 +356,21 @@ func TestRenewalIdentityIgnoresLegalPhase1Selectors(t *testing.T) {
 		t.Fatal("different identity accepted")
 	}
 }
+
+func TestUnsetDataDeadlineDoesNotExpireSession(t *testing.T) {
+	s := NewSession(Config{ManageLifetime: true, Handler: newCapture()})
+	defer s.Close()
+	s.established = true
+	s.renewalRoot = NewSession(Config{})
+	s.maintain()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.lifetimeNext.IsZero() || s.lifetimeTimer != nil {
+		t.Fatal("unset data deadline triggered expiry or a timer")
+	}
+	s.renewalRoot.dataDeadline.Store(time.Now().Add(time.Hour).UnixNano())
+	s.scheduleLifetimeLocked()
+	if s.lifetimeNext.IsZero() || s.lifetimeTimer == nil {
+		t.Fatal("owner data deadline was not scheduled")
+	}
+}

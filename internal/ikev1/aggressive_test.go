@@ -87,6 +87,8 @@ func newPair(t *testing.T, initCfg, respCfg Config) *pair {
 	}
 	p.initiator = NewSession(initCfg)
 	p.responder = NewSession(respCfg)
+	t.Cleanup(p.initiator.Close)
+	t.Cleanup(p.responder.Close)
 	return p
 }
 
@@ -231,18 +233,34 @@ func TestAggressiveModeWrongPassword(t *testing.T) {
 }
 
 func TestAggressiveModeUnknownGroup(t *testing.T) {
-	initCfg, respCfg := remoteAccessConfigs("alice", "password", []byte("group-secret"))
-	initCfg.GroupName = "nonesuch"
-	p := newPair(t, initCfg, respCfg)
-	p.run(t)
+	for _, tc := range []struct {
+		name       string
+		defaultPSK []byte
+		found      bool
+	}{
+		{"unknown", nil, false},
+		{"unknown with matching default", []byte("group-secret"), false},
+		{"empty group key", []byte("group-secret"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initCfg, respCfg := remoteAccessConfigs("alice", "password", []byte("group-secret"))
+			initCfg.GroupName = "nonesuch"
+			respCfg.PSK = tc.defaultPSK
+			if tc.found {
+				respCfg.PSKFor = func(string) ([]byte, bool) { return nil, true }
+			}
+			p := newPair(t, initCfg, respCfg)
+			p.run(t)
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.respErr == nil {
-		t.Fatal("the responder accepted an unknown group")
-	}
-	if p.respRes != nil || p.initRes != nil {
-		t.Error("an SA was established for an unknown group")
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if !errors.Is(p.respErr, ErrAuth) {
+				t.Fatalf("responder failed with %v, want ErrAuth", p.respErr)
+			}
+			if p.respRes != nil || p.initRes != nil {
+				t.Error("an SA was established without a valid group key")
+			}
+		})
 	}
 }
 

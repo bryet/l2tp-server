@@ -2,6 +2,8 @@ package ppp
 
 import "encoding/binary"
 
+const maxOptions = 256
+
 // Control-protocol codes (RFC 1661 section 5), shared by LCP and IPCP.
 const (
 	codeConfigureRequest = 1
@@ -58,6 +60,9 @@ type option struct {
 func parseOptions(b []byte) ([]option, bool) {
 	var opts []option
 	for len(b) > 0 {
+		if len(opts) >= maxOptions {
+			return nil, false
+		}
 		if len(b) < 2 {
 			return nil, false
 		}

@@ -180,6 +180,8 @@ type parsedProposal struct {
 	transforms []parsedTransform
 }
 
+const maxSAItems = 64
+
 // parseSA validates the whole proposal/transform chain before selection. A
 // later malformed proposal cannot be hidden behind an acceptable first one.
 func parseSA(body []byte) ([]parsedProposal, error) {
@@ -196,6 +198,9 @@ func parseSA(body []byte) ([]parsedProposal, error) {
 	var proposals []parsedProposal
 	var lastProposal uint8
 	for len(chain) != 0 {
+		if len(proposals) >= maxSAItems {
+			return nil, fmt.Errorf("ikev1: too many proposals")
+		}
 		if len(chain) < 8 {
 			return nil, fmt.Errorf("ikev1: truncated proposal")
 		}
@@ -215,6 +220,9 @@ func parseSA(body []byte) ([]parsedProposal, error) {
 		spiSize, ntrans := int(prop[2]), int(prop[3])
 		if ntrans == 0 {
 			return nil, fmt.Errorf("ikev1: empty proposal")
+		}
+		if ntrans > maxSAItems {
+			return nil, fmt.Errorf("ikev1: too many transforms")
 		}
 		if len(prop) < 4+spiSize {
 			return nil, fmt.Errorf("ikev1: proposal SPI overruns")

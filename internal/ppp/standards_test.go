@@ -8,7 +8,34 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"example.com/l2tp-server/internal/mschap"
 )
+
+func TestMSCHAPNameLengths(t *testing.T) {
+	var challenge [mschap.ChallengeLen]byte
+	response := make([]byte, 1+mschapResponseValueLen)
+	response[0] = mschapResponseValueLen
+	limit := strings.Repeat("é", 128) // 256 bytes on the wire
+	for _, tc := range []struct {
+		name        string
+		challengeOK bool
+		responseOK  bool
+	}{
+		{"", true, false},
+		{limit, true, true},
+		{limit + "x", false, false},
+	} {
+		_, name, ok := parseChallenge(buildChallenge(challenge, tc.name))
+		if ok != tc.challengeOK || (ok && name != tc.name) {
+			t.Errorf("challenge name of %d bytes: ok=%v, got %d bytes", len(tc.name), ok, len(name))
+		}
+		_, _, user, ok := parseResponse(append(response, tc.name...))
+		if ok != tc.responseOK || (ok && user != tc.name) {
+			t.Errorf("response name of %d bytes: ok=%v, got %d bytes", len(tc.name), ok, len(user))
+		}
+	}
+}
 
 func TestFailureContainsACompleteMSCHAPChallenge(t *testing.T) {
 	s, _, _ := auditServer(t)
@@ -171,4 +198,30 @@ func (c *packetCapture) snapshot() [][]byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([][]byte(nil), c.frames...)
+}
+
+func TestMalformedResponseStopsAuthenticationBeforeLookup(t *testing.T) {
+	s, h, _ := auditServer(t)
+	s.cfg.Auth = func(string) (string, bool) {
+		t.Error("malformed response reached account lookup")
+		return "", false
+	}
+	s.phase = phaseAuth
+	s.sendChallenge()
+	body := make([]byte, 1+mschapResponseValueLen+maxMSCHAPUsernameLen+1)
+	body[0] = mschapResponseValueLen
+	s.Receive(encodeFrame(ProtocolCHAP, cpPacket{Code: chapResponse, ID: s.authID, Body: body}.marshal()))
+	if h.err == nil || h.authed || s.phase != phaseClosed {
+		t.Fatal("malformed response did not terminate authentication")
+	}
+}
+
+func TestOptionCountLimit(t *testing.T) {
+	wire := bytes.Repeat([]byte{optPFC, 2}, maxOptions+1)
+	if opts, ok := parseOptions(wire[:2*maxOptions]); !ok || len(opts) != maxOptions {
+		t.Fatal("rejected options at limit")
+	}
+	if _, ok := parseOptions(wire); ok {
+		t.Fatal("accepted too many options")
+	}
 }

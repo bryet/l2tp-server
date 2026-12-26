@@ -113,3 +113,51 @@ func TestPhaseOneRequiresOneProposalButAllowsZeroNumbering(t *testing.T) {
 		t.Fatalf("zero-numbered phase-one proposal rejected: %v", err)
 	}
 }
+
+func TestSAItemLimits(t *testing.T) {
+	for _, count := range []int{maxSAItems, maxSAItems + 1} {
+		wantOK := count == maxSAItems
+		body := saPrefix()
+		tr := buildTransform(payloadNone, 1, transformKeyIKE, nil)
+		for i := range count {
+			next := uint8(payloadProposal)
+			if i == count-1 {
+				next = payloadNone
+			}
+			body = append(body, buildProposal(next, uint8(i+1), protoISAKMP, nil, 1, tr)...)
+		}
+		if _, err := parseSA(body); (err == nil) != wantOK {
+			t.Errorf("%d proposals: %v", count, err)
+		}
+		body = buildPhase1SA(make([]ikeProposal, count))
+		if _, err := parseSA(body); (err == nil) != wantOK {
+			t.Errorf("%d transforms: %v", count, err)
+		}
+	}
+}
+
+func TestPayloadAndAttributeLimits(t *testing.T) {
+	for _, count := range []int{maxPayloads, maxPayloads + 1} {
+		wantOK := count == maxPayloads
+		list := make([]payload, count)
+		for i := range list {
+			list[i].typ = payloadID
+		}
+		first, chain := payloadChain(list)
+		if _, _, err := parsePayloads(first, chain); (err == nil) != wantOK {
+			t.Errorf("%d payloads: %v", count, err)
+		}
+		if _, err := parseAttrs(encodeAttrs(make([]attr, count))); (err == nil) != wantOK {
+			t.Errorf("%d attributes: %v", count, err)
+		}
+	}
+}
+
+func TestPhaseOneIdentityLengthLimit(t *testing.T) {
+	for _, typ := range []uint8{idFQDN, idUserFQDN, idKeyID} {
+		body := buildID(identity{idType: typ, data: make([]byte, maxPhase1IdentityLen)})
+		if !validPhase1ID(body) || validPhase1ID(append(body, 0)) {
+			t.Errorf("wrong identity length limit for type %d", typ)
+		}
+	}
+}

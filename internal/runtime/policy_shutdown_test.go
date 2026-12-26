@@ -120,6 +120,45 @@ func TestPolicyStoppedAccessRejectsRequests(t *testing.T) {
 	}
 }
 
+func TestPolicyConcurrentCommitAndAbort(t *testing.T) {
+	initial, candidate := policyShutdownRuntime(t), policyShutdownRuntime(t)
+	r := &policyRouter{current: initial.generation, all: []*policyGeneration{initial.generation}}
+	before := option.Options{Route: &option.RouteOptions{Final: "old"}}
+	after := option.Options{Route: &option.RouteOptions{Final: "new"}}
+	b := &Box{policy: r, applied: before}
+	u := &PolicyUpdate{box: b, options: after, runtime: candidate}
+
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	var result error
+	workers.Go(func() {
+		<-start
+		result = u.Commit()
+	})
+	workers.Go(func() {
+		<-start
+		u.Abort()
+	})
+	close(start)
+	workers.Wait()
+
+	if err := u.Commit(); err != result {
+		t.Fatalf("repeated commit changed result from %v to %v", result, err)
+	}
+	switch {
+	case result == nil:
+		if r.current != candidate.generation || !sameOptions(b.applied, after) || candidate.closed.Load() || !initial.closed.Load() {
+			t.Fatal("abort disturbed the committed policy")
+		}
+	case errors.Is(result, net.ErrClosed):
+		if r.current != initial.generation || !sameOptions(b.applied, before) || initial.closed.Load() || !candidate.closed.Load() {
+			t.Fatal("commit published or leaked the aborted policy")
+		}
+	default:
+		t.Fatal(result)
+	}
+}
+
 func TestPolicyConcurrentShutdownAndPublication(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		initial, candidate := policyShutdownRuntime(t), policyShutdownRuntime(t)

@@ -472,6 +472,7 @@ func (s *ServerSession) handleCHAP(payload []byte) {
 	}
 	peerCh, ntResp, username, ok := parseResponse(pkt.Body)
 	if !ok {
+		s.failLocked(fmt.Errorf("ppp: malformed MS-CHAPv2 response"))
 		return
 	}
 	if s.cfg.Auth == nil {

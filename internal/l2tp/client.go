@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -193,11 +194,15 @@ func (c *Client) fail(err error) {
 	c.closed = true
 	c.closeErr = err
 	t := c.tunnel
+	tun := c.tun
 	c.mu.Unlock()
 
 	close(c.done)
 	go c.ike.Close()
 	c.conn.Close()
+	if closer, ok := tun.(io.Closer); ok {
+		_ = closer.Close()
+	}
 	if t != nil {
 		t.Close()
 	}

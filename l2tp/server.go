@@ -1,6 +1,7 @@
 package l2tp
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"log/slog"
@@ -119,34 +120,35 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	case len(cfg.Users) == 0:
 		return nil, fmt.Errorf("l2tp: at least one user is required")
 	}
+	for username, password := range cfg.Users {
+		user := User{Name: username, Password: password}
+		if err := user.validate(); err != nil {
+			return nil, err
+		}
+	}
 	logger := vlog.From(cfg.Logger)
-	poolCIDR := cfg.Pool
-	if poolCIDR == "" {
-		poolCIDR = defaultPool
+	poolCIDR := cmp.Or(cfg.Pool, defaultPool)
+	port := cmp.Or(cfg.Port, defaultPort)
+	listen := cmp.Or(cfg.ListenIP, "0.0.0.0")
+	listenIP, publicIP, err := parseServerNetwork(listen, cmp.Or(cfg.PublicIP, listen), port, poolCIDR)
+	if err != nil {
+		return nil, err
 	}
 	pool, gateway, err := dataplane.NewAddrPool(poolCIDR)
 	if err != nil {
 		return nil, fmt.Errorf("l2tp: address pool: %w", err)
-	}
-	port := cfg.Port
-	if port == 0 {
-		port = defaultPort
-	}
-	listenIP := net.ParseIP(cfg.ListenIP)
-	if listenIP == nil {
-		listenIP = net.IPv4zero
 	}
 	// Two sockets: Main Mode arrives on the IKE port, and everything after the
 	// NAT-T float — IKE behind the non-ESP marker, and UDP-encapsulated ESP —
 	// arrives on 4500.
 	ikeConn, err := listenServerUDP(listenIP, port)
 	if err != nil {
-		return nil, fmt.Errorf("l2tp: bind %s:%d: %w", cfg.ListenIP, port, err)
+		return nil, fmt.Errorf("l2tp: bind %s:%d: %w", listen, port, err)
 	}
 	nattConn, err := listenServerUDP(listenIP, nattPort)
 	if err != nil {
 		ikeConn.Close()
-		return nil, fmt.Errorf("l2tp: bind %s:%d: %w", cfg.ListenIP, nattPort, err)
+		return nil, fmt.Errorf("l2tp: bind %s:%d: %w", listen, nattPort, err)
 	}
 	var tun *dataplane.TUN
 	if cfg.PacketDeviceFactory == nil {
@@ -162,7 +164,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		PSK:                 []byte(cfg.PSK),
 		PacketDeviceFactory: cfg.PacketDeviceFactory,
 		Users:               cfg.Users,
-		PublicIP:            net.ParseIP(cfg.PublicIP),
+		PublicIP:            publicIP,
 		Pool:                pool,
 		Gateway:             gateway,
 		DNS:                 cfg.DNS,
@@ -175,13 +177,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 // listenServerUDP binds IPv4 endpoints as AF_INET even for 0.0.0.0. Go's
 // generic "udp" listener otherwise prefers an IPv6 dual-stack socket for a
 // wildcard. L2TP's IPv4 NAT-T data path needs no implicit IPv4-mapped socket.
-// Retain explicit IPv6 bindings for callers outside S-UI.
 func listenServerUDP(ip net.IP, port int) (*net.UDPConn, error) {
-	network := "udp4"
-	if ip != nil && ip.To4() == nil {
-		network = "udp6"
-	}
-	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: ip, Port: port})
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: port})
 	if err != nil {
 		return nil, err
 	}

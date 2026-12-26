@@ -5,6 +5,8 @@ import (
 	"net"
 )
 
+const maxPhase1IdentityLen = 1024
+
 // identity is a decoded Identification payload body (RFC 2407 section 4.6.2).
 type identity struct {
 	idType uint8
@@ -62,7 +64,7 @@ func validPhase1ID(body []byte) bool {
 	case 5:
 		return len(body) == 20 // ID_IPV6_ADDR
 	case idFQDN, idUserFQDN, idKeyID:
-		return len(body) > 4
+		return len(body) > 4 && len(body) <= 4+maxPhase1IdentityLen
 	}
 	return false
 }

@@ -73,12 +73,10 @@ func (c *Config) validate() error {
 		return fmt.Errorf("l2tp: server is required")
 	case c.PSK == "":
 		return fmt.Errorf("l2tp: psk is required")
-	case c.Username == "":
-		return fmt.Errorf("l2tp: user is required")
 	case c.Password == "":
 		return fmt.Errorf("l2tp: password is required")
 	}
-	return nil
+	return ppp.ValidateMSCHAPUsername(c.Username)
 }
 
 func parseOptions(opts map[string]string) (client.Dialer, error) {

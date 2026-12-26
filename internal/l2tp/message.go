@@ -171,6 +171,8 @@ type avp struct {
 	value     []byte
 }
 
+const maxAVPs = 256
+
 // avpBuilder accumulates AVPs for a control message in wire order; Message-Type
 // must be added first (RFC 2661 section 4.1).
 type avpBuilder struct {
@@ -206,12 +208,14 @@ func (b *avpBuilder) addUint32(typ uint16, v uint32) {
 
 func (b *avpBuilder) bytes() []byte { return b.buf }
 
-// parseAVPs decodes the AVP block of a control message. It rejects hidden AVPs
-// (H set): they require the tunnel secret we never negotiate, so an unhidden
-// parse would be wrong rather than merely lossy.
+// parseAVPs counts every AVP on the wire, including skipped optional hidden
+// values. A mandatory hidden AVP requires a tunnel secret we never negotiate.
 func parseAVPs(body []byte) ([]avp, error) {
 	var out []avp
-	for len(body) > 0 {
+	for count := 0; len(body) > 0; count++ {
+		if count >= maxAVPs {
+			return nil, fmt.Errorf("l2tp: too many AVPs")
+		}
 		if len(body) < 6 {
 			return nil, fmt.Errorf("l2tp: truncated AVP header")
 		}

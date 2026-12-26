@@ -96,7 +96,10 @@ func (s *Session) scheduleLifetimeLocked() {
 	if s.renewalRoot != nil {
 		owner = s.renewalRoot
 	}
-	next := time.Unix(0, owner.dataDeadline.Load())
+	var next time.Time
+	if deadline := owner.dataDeadline.Load(); deadline != 0 {
+		next = time.Unix(0, deadline)
+	}
 	include := func(at time.Time) {
 		if !at.IsZero() && (next.IsZero() || at.Before(next)) {
 			next = at
@@ -112,6 +115,10 @@ func (s *Session) scheduleLifetimeLocked() {
 	}
 	for _, expiry := range s.exchangeExpiry {
 		include(expiry)
+	}
+	if next.IsZero() {
+		s.lifetimeNext = time.Time{}
+		return
 	}
 	s.lifetimeNext = next
 	gen := s.lifetimeGeneration
@@ -134,8 +141,8 @@ func (s *Session) maintainGeneration(gen uint64) {
 	if s.renewalRoot != nil {
 		owner = s.renewalRoot
 	}
-	deadline := time.Unix(0, owner.dataDeadline.Load())
-	if !now.Before(deadline) {
+	deadlineNanos := owner.dataDeadline.Load()
+	if deadlineNanos != 0 && !now.Before(time.Unix(0, deadlineNanos)) {
 		s.closed = true
 		s.mu.Unlock()
 		s.cfg.Handler.Failed(ErrExpired)

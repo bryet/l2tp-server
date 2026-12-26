@@ -92,3 +92,23 @@ func TestSeqLess(t *testing.T) {
 		}
 	}
 }
+
+func TestAVPCountLimit(t *testing.T) {
+	var b avpBuilder
+	b.addUint16(avpMessageType, msgHELLO)
+	for range maxAVPs - 1 {
+		b.add(avpHostName, []byte("host"))
+	}
+	if avps, err := parseAVPs(b.bytes()); err != nil || len(avps) != maxAVPs {
+		t.Fatalf("AVPs at limit: %d, %v", len(avps), err)
+	}
+	// Hidden optional AVPs are skipped in the result but still count toward the limit.
+	b.buf[8] = 0x40
+	if avps, err := parseAVPs(b.bytes()); err != nil || len(avps) != maxAVPs-1 {
+		t.Fatalf("optional hidden AVP: %d, %v", len(avps), err)
+	}
+	b.add(avpHostName, []byte("extra"))
+	if _, err := parseAVPs(b.bytes()); err == nil {
+		t.Fatal("accepted too many AVPs")
+	}
+}

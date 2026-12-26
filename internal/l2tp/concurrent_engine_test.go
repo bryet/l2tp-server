@@ -32,7 +32,9 @@ func TestConcurrentUsersSameRouterDisconnectRedialAndRekey(t *testing.T) {
 	}
 	ike, natt := listen(), listen()
 	devices := make(chan sessionDeviceRecord, 32)
-	server := NewServer(ike, natt, nil, ServerConfig{
+	// Match the public server's typed nil TUN in packet-device mode.
+	var hostTUN *dataplane.TUN
+	server := NewServer(ike, natt, hostTUN, ServerConfig{
 		PSK: []byte("secret"), Users: map[string]string{"alice": "alice-pass", "bob": "bob-pass", "carol": "carol-pass"}, Pool: pool, Gateway: gateway,
 		PacketDeviceFactory: func(user string, ip net.IP, mtu uint16) (io.ReadWriteCloser, error) {
 			d := newConcurrentDevice()
@@ -40,8 +42,11 @@ func TestConcurrentUsersSameRouterDisconnectRedialAndRekey(t *testing.T) {
 			return d, nil
 		},
 	})
-	go func() { _ = server.Serve() }()
 	t.Cleanup(func() { server.Close() })
+	if server.tun != nil {
+		t.Fatal("packet-device server retained a host TUN")
+	}
+	go func() { _ = server.Serve() }()
 	type connection struct {
 		client *Client
 		tun    *fakeTUN
@@ -235,3 +240,42 @@ func (d *concurrentDevice) Write(b []byte) (int, error) {
 	}
 }
 func (d *concurrentDevice) Close() error { d.once.Do(func() { close(d.done) }); return nil }
+
+func TestEngineClosesOwnedDevices(t *testing.T) {
+	server := lifecycleServer(t)
+	serverDevice := newConcurrentDevice()
+	server.tun = serverDevice
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-serverDevice.done:
+	default:
+		t.Fatal("server left its TUN open")
+	}
+
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientDevice := newConcurrentDevice()
+	client := NewClient(conn, clientDevice, ClientConfig{})
+	client.Failed(io.EOF)
+	select {
+	case <-clientDevice.done:
+	default:
+		t.Fatal("client left its TUN open on failure")
+	}
+}
+
+func TestServerRequiresPacketDeviceOrTUN(t *testing.T) {
+	server := lifecycleServer(t)
+	if err := server.Serve(); err == nil {
+		t.Fatal("server started without a packet device factory or TUN")
+	}
+	select {
+	case <-server.done:
+	default:
+		t.Fatal("failed startup left server open")
+	}
+}

@@ -238,8 +238,11 @@ func (s *Session) initHandleQM2(first uint8, rest []byte) error {
 	if !ok || !s.supportedESP(esp) || !matchesOfferedTransform(transforms[0], buildPhase2SA(0, s.offeredESP)) {
 		return fmt.Errorf("ikev1: responder chose an unsupported ESP proposal")
 	}
-	s.esp = esp
-	s.outSPI = be32ToU32(spi)
+	outSPI := be32ToU32(spi)
+	if outSPI == 0 {
+		return fmt.Errorf("ikev1: QM2 selected a reserved zero SPI")
+	}
+	s.esp, s.outSPI = esp, outSPI
 
 	// HASH(3) = prf(SKEYID_a, 0 | M-ID | Ni_b | Nr_b).
 	hash3 := s.keys.prf.Apply(s.keys.skeyidA, concat([]byte{0}, be32(s.qmMsgID), s.qmNi, s.qmNr))
@@ -422,9 +425,12 @@ func (s *Session) respHandleQM1(h header, first uint8, rest []byte) error {
 	if err != nil {
 		return err
 	}
-	s.esp = esp
+	outSPI := be32ToU32(spi)
+	if outSPI == 0 {
+		return fmt.Errorf("ikev1: QM1 selected a reserved zero SPI")
+	}
 	s.authenticatedInbound()
-	s.outSPI = be32ToU32(spi) // initiator's inbound SPI: our outbound
+	s.esp, s.outSPI = esp, outSPI // initiator's inbound SPI: our outbound
 	s.inSPI = randSPI()
 	s.qmNr = nonce()
 	s.advance()

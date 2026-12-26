@@ -21,6 +21,22 @@ const (
 // value of PeerChallenge(16) | Reserved(8) | NTResponse(24) | Flags(1).
 const mschapResponseValueLen = 16 + 8 + mschap.NTResponseLen + 1
 
+// Bound the name before converting packet bytes to a string or looking up a user.
+const maxMSCHAPUsernameLen = 256
+
+func validMSCHAPUsernameLen(n int) bool {
+	return n > 0 && n <= maxMSCHAPUsernameLen
+}
+
+// ValidateMSCHAPUsername checks configured accounts against the response parser's
+// byte limit before the caller opens a socket or a device.
+func ValidateMSCHAPUsername(username string) error {
+	if !validMSCHAPUsernameLen(len(username)) {
+		return fmt.Errorf("ppp: MS-CHAPv2 username must be 1 to %d bytes", maxMSCHAPUsernameLen)
+	}
+	return nil
+}
+
 // parseChallenge extracts the authenticator challenge and server name from an
 // MS-CHAPv2 Challenge packet body (Value-Size | Value | Name).
 func parseChallenge(body []byte) (authChallenge [mschap.ChallengeLen]byte, name string, ok bool) {
@@ -32,13 +48,20 @@ func parseChallenge(body []byte) (authChallenge [mschap.ChallengeLen]byte, name 
 		return authChallenge, "", false
 	}
 	copy(authChallenge[:], body[1:1+size])
-	return authChallenge, string(body[1+size:]), true
+	nameBytes := body[1+size:]
+	if len(nameBytes) > maxMSCHAPUsernameLen {
+		return authChallenge, "", false
+	}
+	return authChallenge, string(nameBytes), true
 }
 
 // buildResponse builds an MS-CHAPv2 Response packet body for the given
 // challenge, generating a random peer challenge. It returns the body and the
 // values needed later to verify the server and derive the HLAK.
 func buildResponse(authChallenge [mschap.ChallengeLen]byte, username, password string) (body []byte, peerChallenge [mschap.ChallengeLen]byte, ntResponse [mschap.NTResponseLen]byte, err error) {
+	if err := ValidateMSCHAPUsername(username); err != nil {
+		return nil, peerChallenge, ntResponse, err
+	}
 	if _, err = rand.Read(peerChallenge[:]); err != nil {
 		return nil, peerChallenge, ntResponse, fmt.Errorf("ppp: peer challenge: %w", err)
 	}
@@ -99,7 +122,11 @@ func parseResponse(body []byte) (peerChallenge [mschap.ChallengeLen]byte, ntResp
 	// value[16:24] reserved
 	copy(ntResponse[:], value[24:48])
 	// value[48] flags
-	return peerChallenge, ntResponse, string(body[1+size:]), true
+	usernameBytes := body[1+size:]
+	if !validMSCHAPUsernameLen(len(usernameBytes)) {
+		return peerChallenge, ntResponse, "", false
+	}
+	return peerChallenge, ntResponse, string(usernameBytes), true
 }
 
 // verifyResponse checks a client's NT response by recomputing it from the

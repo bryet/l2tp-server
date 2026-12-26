@@ -66,6 +66,11 @@ type Server struct {
 }
 
 func NewServer(ike, natt *net.UDPConn, tun tunIO, cfg ServerConfig) *Server {
+	if cfg.PacketDeviceFactory != nil {
+		// The caller may pass a typed nil *dataplane.TUN. In this mode only
+		// per-session devices are used and closed by the server.
+		tun = nil
+	}
 	return &Server{ikeSlots: make(chan struct{}, 256), cryptoSlots: make(chan struct{}, 4), cfg: cfg, ikeConn: dataplane.NewPacketConn(ike), nattConn: dataplane.NewPacketConn(natt), tun: tun, pool: cfg.Pool, gateway: cfg.Gateway, logger: cfg.Logger,
 		gate: dataplane.NewGate(dataplane.AdmissionConfig{}), byCookie: map[[8]byte]*serverPeer{}, bySPI: map[uint32]*serverPeer{}, byIP: map[uint32]*serverCall{},
 		byTunnel: map[uint16]*serverControl{}, byInitial: map[controlKey]*serverControl{}, done: make(chan struct{}), serveErr: make(chan error, 3)}
@@ -78,6 +83,11 @@ func (s *Server) mtu() int {
 }
 func (s *Server) Serve() error {
 	if s.cfg.PacketDeviceFactory == nil {
+		if s.tun == nil {
+			err := errors.New("l2tp: TUN is required when no packet device factory is configured")
+			_ = s.Close()
+			return err
+		}
 		go s.tunLoop()
 	}
 	go s.recvIKE()
@@ -95,6 +105,9 @@ func (s *Server) Close() error {
 		close(s.done)
 		s.ikeConn.Close()
 		s.nattConn.Close()
+		if closer, ok := s.tun.(io.Closer); ok {
+			_ = closer.Close()
+		}
 		s.mu.Lock()
 		peers := map[*serverPeer]bool{}
 		for _, p := range s.byCookie {
@@ -449,6 +462,12 @@ func (p *serverPeer) Established(r ikev1.Result) {
 		p.mu.Unlock()
 		p.srv.mu.Unlock()
 		go p.srv.removePeer(p, errors.New("l2tp: IKE renewal changed client identity"))
+		return
+	}
+	if owner := p.srv.bySPI[r.InSPI]; owner != nil && owner != p {
+		p.mu.Unlock()
+		p.srv.mu.Unlock()
+		go p.srv.removePeer(p, errors.New("l2tp: ESP SPI collision"))
 		return
 	}
 	p.identity = identity

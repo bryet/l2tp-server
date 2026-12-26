@@ -269,3 +269,19 @@ func TestCarrierProofCannotAuthorizeFutureCall(t *testing.T) {
 		t.Fatal("call proof retained after removal")
 	}
 }
+
+func TestSPICollisionPreservesExistingOwner(t *testing.T) {
+	s, owner, policy := concurrentServerFixture(t)
+	other := replacementFixture(t, s, owner, 3)
+	other.Established(ikev1.Result{PeerID: []byte{1, 0, 0, 0, 10, 0, 0, 2}, Transport: policy, InSPI: owner.inSPI, OutSPI: 9, Lifetime: time.Hour})
+	select {
+	case <-other.done:
+	case <-time.After(time.Second):
+		t.Fatal("conflicting peer was not closed")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.bySPI) != 1 || s.bySPI[owner.inSPI] != owner || s.byCookie[owner.cookie] != owner {
+		t.Fatal("collision disturbed the existing SPI mapping")
+	}
+}

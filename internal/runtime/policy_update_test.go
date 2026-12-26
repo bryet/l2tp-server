@@ -11,6 +11,7 @@ import (
 
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -26,6 +27,52 @@ func policyTestCore(t *testing.T) *Core {
 	}
 	t.Cleanup(func() { _ = c.Stop() })
 	return c
+}
+
+// These decisions precede candidate construction. Exercise the real decoder
+// and PreparePolicy under -race without starting a native network monitor.
+func TestPolicyReloadStartupSettings(t *testing.T) {
+	const raw = `{"log":{"level":"error"},"inbounds":[{"type":"l2tp","tag":"vpn","listen_port":500,"public_ip":"192.0.2.1","psk":"test-only","users":[{"name":"alice","password":"first"}]}]}`
+	c := NewCore()
+	var applied option.Options
+	if err := applied.UnmarshalJSONContext(c.ctx, []byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	initial := policyShutdownRuntime(t)
+	router := &policyRouter{current: initial.generation, all: []*policyGeneration{initial.generation}}
+	c.instance = &Box{policy: router, applied: applied}
+	c.isRunning = true
+
+	for _, tc := range []struct{ from, to, want string }{
+		{`"error"`, `"info"`, "global settings"},
+		{`"listen_port":500`, `"listen_port":1500`, "inbounds"},
+		{`"test-only"`, `"changed"`, "inbounds"},
+		{`"first"`, `"second"`, "inbounds"},
+	} {
+		next := strings.Replace(raw, tc.from, tc.to, 1)
+		update, err := c.PreparePolicy([]byte(next))
+		if err == nil {
+			update.Abort()
+			t.Fatalf("accepted change to %s", tc.from)
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("change to %s: %v", tc.from, err)
+		}
+	}
+	update, err := c.PreparePolicy([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer update.Abort()
+	if update.runtime != nil {
+		t.Fatal("unchanged policy prepared a replacement")
+	}
+	if err := update.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if router.current != initial.generation || initial.closed.Load() || initial.generation.refs != 0 {
+		t.Fatal("rejected or unchanged reload disturbed the active policy")
+	}
 }
 
 func policyTestConnection(t *testing.T, c *Core, user string) net.Conn {
