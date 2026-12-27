@@ -1,56 +1,56 @@
 # l2tp-server 会话交接记录
 
-本次交接由用户手动交接指令 `整理交接` 触发。
+本次交接由自动预警触发，当前会话用量为 80 次模型调用、约 189,507 tokens。
 
 ## 当前总目标与验收标准
 
-继续审查项目并完成一组低风险、可测试的数据面优化。通过全仓测试、静态检查、竞态测试和 Darwin ARM64 编译检查，保留现有工作区约束并提交本次改动。
+继续审查项目并完成低风险、可测试的数据面优化。每项改动需保持现有协议、路由、MTU、GSO 和流量 shaping 语义，通过全仓测试、静态检查、竞态测试和 Darwin ARM64 编译检查后提交到本地 `main`，不推送远端。
 
 ## 已完成改动清单
 
+- `dataplane/routes.go`、`dataplane/pump.go`、`dataplane/pump_gso_linux.go`、`dataplane/routes_test.go`
+  - 路由查找复用一次 `netip.Addr.As4` 或 `As16`，保留 `/32` 和 `/128` 终点节点检查。
+  - 在已有出站路由读锁中直接读取 MTU，移除额外的 MTU 读锁。
+  - 增加路由查找基准。
+- `dataplane/counters.go`、`dataplane/pump.go`、`dataplane/gro_linux.go`
+  - 认证成功的入站包共享一次时间戳，同时更新泵级 liveness 和隧道级 `LastSeen`。
+  - 普通入站和 GRO 聚合路径复用同一时间戳。
+- `dataplane/pump.go`、`dataplane/gro_linux.go`、`dataplane/counters.go`
+  - 新增 `inboundBinding`，让普通隧道和 MultiTunnel 共用一次 demux、`byKey` map 查找和源地址更新。
+  - 消除普通入站和 GRO 路径中先判断 MultiTunnel、再重复查找的工作。
 - `dataplane/pump.go`
-  - 在出站路由已有的 `RLock` 中直接读取 MTU，移除每个数据包额外的一次 MTU 读锁。
-  - 删除不再需要的 `innerMTU` 辅助方法。
+  - nil shaper 直接调用 `Tunnel.Encapsulate`，跳过无效的 shaper 方法调用。
 - `dataplane/pump_gso_linux.go`
-  - 在 GSO 批量发送的现有路由读锁中直接读取 MTU，保持普通出站路径和 GSO 路径一致。
-- `dataplane/routes.go`
-  - 路由查找时每次只调用一次 `netip.Addr.As4` 或 `As16`，避免在每一位上重复转换地址。
-  - 无效地址直接返回空路由。
-  - 保留 `/32` 和 `/128` 终点节点的最长前缀匹配。
-- `dataplane/routes_test.go`
-  - 新增 `BenchmarkRouteTableLookup`，覆盖 IPv4、IPv6、默认路由和更具体路由。
+  - GSO TSO segment 直接调用 `Tunnel.Encapsulate`，绕过 shaper 的 flow map、时钟和 padding capability 检查。
+  - 该路径按既有注释保持 bulk super-frame 不参与 downstream shaping，短的最后一个 segment 也保持原长度。
+- `dataplane/pump_gso_test.go`
+  - 增加 `TestPumpVnetSegmentsBypassShaper`，验证 GSO 路径不会调用 `EncapsulatePadded`，并保留最后一个短 segment 的长度。
 
 ## 已运行验证与真实结果
 
 - `go test ./...` 通过。
 - `go vet ./...` 通过。
 - `CGO_ENABLED=1 go test -race ./dataplane -count=1` 通过。
-- `CGO_ENABLED=1 go test -race ./dataplane -run 'Test(Pump|RouteTable)' -count=1` 通过。
-- `go test ./dataplane -run '^TestRouteTable' -count=1 -timeout=30s -v` 通过。
-- `go test ./dataplane -run '^(TestRouteTable|TestPumpVnetSegmentsAndBatches)$' -count=1 -timeout=30s -v` 中的 GSO 测试通过。该正则没有匹配带后缀的路由测试，路由测试随后使用上一条命令单独通过。
 - `GOOS=darwin GOARCH=arm64 go test -c ./dataplane -o /tmp/l2tp-dataplane-darwin.test` 通过。
+- 定向 Pump、GRO、路由、keepalive、shaper 和 GSO 测试通过。
 - `git diff --check` 通过。
-- `BenchmarkRouteTableLookup` 当前约为 `47 ns/op`、`0 B/op`、`0 allocs/op`。
-- `BenchmarkPumpOutbound/64B` 当前约为 `516 ns/op`、`112 B/op`、`1 allocs/op`。
-- 运行时提示 `GOPATH` 与 `GOROOT` 都是 `/root/go`，没有影响测试结果。
-- 第一次完整 `go test ./dataplane -count=1` 曾因本次路由优化遗漏 `/32` 和 `/128` 终点节点检查而卡在 `TestPumpVnetSegmentsAndBatches`。已通过 goroutine 栈定位并修复，修复后完整数据面测试、全仓测试和竞态测试均通过。
-- 一次包含清理临时文件的验证命令被执行环境拒绝，实际测试没有因此改变。随后去掉清理命令重新完成了全部验证。
+- 当前入站基准仍为每包一次分配，64 字节约 `407–427 ns/op`，576 字节约 `841–864 ns/op`，1400 字节约 `1.26–1.33 us/op`。宿主机调度造成旧版对照波动，没有报告未经稳定化的百分比提升。
+- 之前已完成的路由、MTU、入站时间戳和重复入站查找优化均已提交，相关验证见历史提交和本文件。
 
 ## 未完成事项与下一步第一条指令
 
-本次优化已完成，当前改动和 `HANDOFF.md` 已准备提交。新会话接手后的第一步执行
+当前 GSO shaper 旁路优化已完成并提交。新会话接手后的第一步执行
 
 ```bash
-git status --short --branch && git log -2 --oneline --decorate
+git status --short --branch && git log -3 --oneline --decorate
 ```
 
-随后阅读本文件和其中列出的四个关键代码文件，核对提交内容与工作区，再决定是否继续寻找下一项优化。不要重复已经完成的路由和 MTU 改动。
+随后完整阅读本文件和最近修改涉及的 `dataplane/pump.go`、`dataplane/pump_gso_linux.go`、`dataplane/pump_gso_test.go`，核对提交内容与工作区，再选择下一项尚未重复的低风险数据面优化。不要重复路由、MTU、入站时间戳、入站绑定查找或 GSO shaper 旁路改动。
 
 ## 关键约束与已排雷结论
 
-- 本次只提交 `dataplane/pump.go`、`dataplane/pump_gso_linux.go`、`dataplane/routes.go`、`dataplane/routes_test.go` 和本文件。
-- 不推送远端，不切换分支，不覆盖其他用户改动。
-- 当前分支为本地 `main`，交接前工作区只有上述四个数据面文件的本次改动。
-- 路由查找优化必须检查最终深度节点，否则 `/32` 和 `/128` 路由会失效。该回归已经复现、修复并由路由测试和 GSO 测试覆盖。
-- MTU 读取仍与 `SetInnerMTU` 共用 `Pump.mu`，没有引入数据竞态。
-- 本次没有扩大公共接口，也没有改变路由最长前缀、GSO 批量发送或路径 MTU 语义。
+- 当前分支为本地 `main`，不推送远端，不切换分支。
+- 本次自动交接前工作区只有 `dataplane/pump.go`、`dataplane/pump_gso_linux.go`、`dataplane/pump_gso_test.go` 和本文件的任务改动。
+- 未扩大公共接口，也没有改变普通出站 shaping 的行为。
+- GSO 路径绕过 shaper 是既有代码注释规定的 bulk 流量行为，新增测试覆盖了短的最终 segment，避免 padding 语义悄然恢复。
+- 旧版与当前版的微基准受宿主机调度影响明显，后续应继续以分配数、定向基准和完整验证共同判断优化收益。

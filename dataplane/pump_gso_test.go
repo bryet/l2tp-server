@@ -81,6 +81,23 @@ func (t *prefixTunnel) Encapsulate(p []byte) ([]byte, error) {
 }
 func (t *prefixTunnel) Decapsulate(p []byte) ([]byte, error) { return p, nil }
 
+type shapingPrefixTunnel struct {
+	prefixTunnel
+	padded int
+}
+
+func (t *shapingPrefixTunnel) EncapsulatePadded(p []byte, minInner int) ([]byte, error) {
+	t.padded++
+	out, err := t.Encapsulate(p)
+	if err != nil {
+		return nil, err
+	}
+	if grow := minInner - len(p); grow > 0 {
+		out = append(out, make([]byte, grow)...)
+	}
+	return out, nil
+}
+
 // vnetFrame prepends a virtio-net header to pkt.
 func vnetFrame(hdr virtioNetHdr, pkt []byte) []byte {
 	f := make([]byte, virtioNetHdrLen+len(pkt))
@@ -164,6 +181,36 @@ func TestPumpVnetFallsBackToSingleSends(t *testing.T) {
 		if out[0] != 0xEE {
 			t.Fatalf("segment %d not encapsulated", i)
 		}
+	}
+}
+
+// TSO carries bulk traffic, so the shaper must stay out of its segment loop.
+// In particular, a short final segment must remain short rather than spending
+// flow-table work and being padded to the inner MTU.
+func TestPumpVnetSegmentsBypassShaper(t *testing.T) {
+	segs := validSegments(t, 7, 5000, 0x10, 2500, 1000)
+	tun := &shapingPrefixTunnel{prefixTunnel: prefixTunnel{peer: &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 4500}}}
+	pump := NewPump(newFakeGSOTUN(), func([]byte, *net.UDPAddr) {}, SPIDemux, nil)
+	pump.SetInnerMTU(len(segs[0]))
+	pump.SetShaper(NewShaper(ShapeConfig{Bytes: 1 << 20}))
+	pump.AddTunnel(tun)
+
+	var sent [][]byte
+	pump.SetBatchSender(func(pkts [][]byte, _ *net.UDPAddr) {
+		for _, pkt := range pkts {
+			sent = append(sent, append([]byte(nil), pkt...))
+		}
+	})
+	pump.sendSegments(segs, nil)
+
+	if tun.padded != 0 {
+		t.Fatalf("GSO segment loop called EncapsulatePadded %d times, want 0", tun.padded)
+	}
+	if len(sent) != len(segs) {
+		t.Fatalf("sent %d segments, want %d", len(sent), len(segs))
+	}
+	if got, want := len(sent[len(sent)-1]), len(segs[len(segs)-1])+1; got != want {
+		t.Fatalf("final segment length = %d, want %d without padding", got, want)
 	}
 }
 

@@ -269,10 +269,13 @@ func (p *Pump) SetShaper(s *Shaper) {
 }
 
 // encap encapsulates one inner packet, padding it when the shaper asks for a
-// size and the tunnel can produce one. A tunnel that implements no padding, or
-// a shaper that wants none, takes the plain path with one type assertion of
-// overhead.
+// size and the tunnel can produce one. A nil shaper takes the direct plain
+// path, while a configured shaper pays the capability check only when it asks
+// for padding.
 func (p *Pump) encap(t Tunnel, pkt []byte, mtu int) ([]byte, error) {
+	if p.shaper == nil {
+		return t.Encapsulate(pkt)
+	}
 	if target := p.shaper.Target(pkt, mtu); target > 0 {
 		if pt, ok := t.(PaddingTunnel); ok {
 			return pt.EncapsulatePadded(pkt, target)

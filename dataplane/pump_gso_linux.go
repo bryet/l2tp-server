@@ -109,7 +109,7 @@ func (p *Pump) sendSegments(segs [][]byte, outs [][]byte) [][]byte {
 		// super-frame for bulk transfer, and its segments already arrive at
 		// the MTU. That is the right outcome — a super-frame is never a
 		// handshake, so there is nothing for the shaper to hide.
-		out, err := p.encap(t, seg, mtu)
+		out, err := t.Encapsulate(seg)
 		if err != nil {
 			p.drops[DropEncapFailed].Add(1)
 			if p.log != nil {
