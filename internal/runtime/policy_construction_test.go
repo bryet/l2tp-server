@@ -30,6 +30,82 @@ func (o *constructionOutbound) Start(stage adapter.StartStage, scope *adapter.Sc
 	return nil
 }
 
+func registerConstructionProbe(c *Core) *constructionOutbound {
+	probe := &constructionOutbound{}
+	registry := service.FromContext[adapter.OutboundRegistry](c.ctx).(*outbound.Registry)
+	outbound.Register[struct{}](registry, "construction-probe", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, _ string, _ struct{}) (adapter.Outbound, error) {
+		probe.ctx = ctx
+		return probe, nil
+	})
+	return probe
+}
+
+func TestInitialPolicyCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{"constructor failure", `{"outbounds":[{"type":"construction-probe","tag":"one"},{"type":"direct","tag":"bad","detour":"invalid"}]}`, "initialize outbound[1]"},
+		{"logger failure", `{"log":{"output":"` + t.TempDir() + `"},"outbounds":[{"type":"construction-probe","tag":"one"}]}`, "start logger"},
+		{"missing DNS server", `{"outbounds":[{"type":"construction-probe","tag":"one"}],"dns":{"final":"missing"}}`, "default DNS server not found"},
+		{"normal stop", `{"log":{"level":"error"},"outbounds":[{"type":"construction-probe","tag":"one"}]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewCore()
+			probe := registerConstructionProbe(c)
+			defer c.Stop()
+			err := c.Start([]byte(tc.raw))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if probe.closed != 0 || probe.ctx.Err() != nil {
+					t.Fatal("outbound closed before stop")
+				}
+				if err := c.Stop(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected startup error containing %q, got %v", tc.wantErr, err)
+			}
+			if probe.initialized != 1 || probe.closed != 1 {
+				t.Errorf("outbound initialized %d times and closed %d times", probe.initialized, probe.closed)
+			}
+			if probe.ctx == nil || probe.ctx.Err() == nil {
+				t.Error("outbound construction context not cancelled")
+			}
+			if c.GetInstance() != nil || service.FromContext[adapter.OutboundManager](c.ctx) != nil {
+				t.Error("core retained the previous instance or manager")
+			}
+			if err := c.Start(policyTestConfig("192.0.2.1", "5s")); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			policyDNSAnswer(t, c, "192.0.2.1")
+		})
+	}
+}
+
+func TestCoreRefusesSecondStartUntilStopped(t *testing.T) {
+	c := policyTestCore(t)
+	first := c.GetInstance()
+	defer first.Close()
+	if err := c.Start(policyTestConfig("192.0.2.2", "5s")); err == nil {
+		t.Fatal("second start replaced the running box")
+	}
+	if first != c.GetInstance() || !c.IsRunning() {
+		t.Fatal("second start disturbed the first box")
+	}
+	policyDNSAnswer(t, c, "192.0.2.1")
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(policyTestConfig("192.0.2.2", "5s")); err != nil {
+		t.Fatal(err)
+	}
+	policyDNSAnswer(t, c, "192.0.2.2")
+}
+
 // Fail before native network startup: resources created before a later
 // constructor/default-selection error must close without touching access.
 func TestPolicyConstructionFailureClosesCandidateOnly(t *testing.T) {
@@ -39,12 +115,7 @@ func TestPolicyConstructionFailureClosesCandidateOnly(t *testing.T) {
 	} {
 		t.Run(raw, func(t *testing.T) {
 			c := NewCore()
-			probe := &constructionOutbound{}
-			registry := service.FromContext[adapter.OutboundRegistry](c.ctx).(*outbound.Registry)
-			outbound.Register[struct{}](registry, "construction-probe", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, _ string, _ struct{}) (adapter.Outbound, error) {
-				probe.ctx = ctx
-				return probe, nil
-			})
+			probe := registerConstructionProbe(c)
 			box, err := NewBox(Options{Context: c.ctx})
 			if err != nil {
 				t.Fatal(err)
@@ -54,7 +125,7 @@ func TestPolicyConstructionFailureClosesCandidateOnly(t *testing.T) {
 			if err := options.UnmarshalJSONContext(c.ctx, []byte(raw)); err != nil {
 				t.Fatal(err)
 			}
-			p, err := box.preparePolicy(options)
+			p, err := box.preparePolicy(options, box.policy.current.runtime, nil)
 			if err == nil {
 				p.close()
 				t.Fatal("invalid candidate succeeded")

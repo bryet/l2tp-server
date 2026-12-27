@@ -15,6 +15,7 @@ import (
 // serves traffic. Abort releases prepared resources when it is not committed.
 type PolicyUpdate struct {
 	box       *Box
+	base      *policyGeneration
 	runtime   *policyRuntime
 	options   option.Options
 	impact    policyImpact
@@ -30,23 +31,60 @@ func (u *PolicyUpdate) Abort() {
 		}
 	})
 }
+
 func (u *PolicyUpdate) Commit() error {
 	u.once.Do(func() {
-		if u.runtime != nil {
-			u.commitErr = u.box.policy.publish(u.runtime.generation, u.impact)
-			if u.commitErr != nil {
-				return
-			}
+		u.commitErr = u.publish()
+		if u.commitErr != nil && u.runtime != nil {
+			u.runtime.close()
 		}
-		u.box.policy.mu.Lock()
-		if u.box.policy.stopped {
-			u.commitErr = net.ErrClosed
-		} else {
-			u.box.applied = u.options
-		}
-		u.box.policy.mu.Unlock()
 	})
 	return u.commitErr
+}
+
+// The invalidation set and even the decision to skip a rebuild are only
+// valid for the generation that was read during preparation.
+func (u *PolicyUpdate) publish() error {
+	r := u.box.policy
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return net.ErrClosed
+	}
+	if r.current != u.base {
+		r.mu.Unlock()
+		return fmt.Errorf("policy changed during preparation, reload again")
+	}
+	u.box.applied = u.options
+	if u.runtime == nil {
+		r.mu.Unlock()
+		return nil
+	}
+	previous := append([]*policyGeneration(nil), r.all...)
+	g := u.runtime.generation
+	r.current = g
+	r.all = append(r.all, g)
+	r.mu.Unlock()
+
+	// Earlier DNS-only updates may still hold affected connections. Retirement
+	// can run callbacks and wait for I/O, so it must stay outside the lock.
+	for _, old := range previous {
+		old.retire(u.impact)
+	}
+	r.mu.Lock()
+	live := r.all[:0]
+	for _, old := range r.all {
+		old.mu.Lock()
+		keep := !old.runtime.closed.Load()
+		old.mu.Unlock()
+		if keep {
+			live = append(live, old)
+		}
+	}
+	clear(r.all[len(live):])
+	r.all = live
+	r.mu.Unlock()
+	return nil
 }
 
 func (c *Core) PreparePolicy(raw []byte) (*PolicyUpdate, error) {
@@ -54,19 +92,19 @@ func (c *Core) PreparePolicy(raw []byte) (*PolicyUpdate, error) {
 	if err != nil {
 		return nil, err
 	}
-	var options option.Options
-	if err := options.UnmarshalJSONContext(c.ctx, raw); err != nil {
+	options, err := c.decodeOptions(raw)
+	if err != nil {
 		return nil, err
 	}
-	generation := b.policy.acquire()
+	b.policy.mu.Lock()
+	generation := b.policy.acquireLocked()
+	applied := b.applied
+	b.policy.mu.Unlock()
 	if generation == nil {
 		return nil, net.ErrClosed
 	}
 	defer generation.release()
 	current := generation.runtime
-	b.policy.mu.Lock()
-	applied := b.applied
-	b.policy.mu.Unlock()
 	// There is no separate panel transaction to apply access changes in the
 	// standalone server. Never report a new PSK or user list as live on reload.
 	if !sameOptions(applied.Inbounds, options.Inbounds) || !sameOptions(applied.Endpoints, options.Endpoints) || !sameOptions(applied.Services, options.Services) {
@@ -75,7 +113,7 @@ func (c *Core) PreparePolicy(raw []byte) (*PolicyUpdate, error) {
 	if !sameOptions(policyBase(applied), policyBase(options)) {
 		return nil, fmt.Errorf("changes to global settings require stopping the core before saving; current dial-up sessions are unchanged")
 	}
-	update := &PolicyUpdate{box: b, options: options}
+	update := &PolicyUpdate{box: b, base: generation, options: options}
 	if sameOptions(applied.Route, options.Route) && sameOptions(applied.DNS, options.DNS) && sameOptions(applied.Outbounds, options.Outbounds) && sameOptions(applied.HTTPClients, options.HTTPClients) {
 		return update, nil
 	}
@@ -108,7 +146,8 @@ func (c *Core) PreparePolicy(raw []byte) (*PolicyUpdate, error) {
 			return nil, fmt.Errorf("policy hot reload is not supported with TUN inbounds; stop the core before saving")
 		}
 	}
-	p, err := b.preparePolicy(options)
+	changed := changedOutboundTags(applied.Outbounds, options.Outbounds)
+	p, err := b.preparePolicy(options, current, changed)
 	if err != nil {
 		return nil, fmt.Errorf("prepare policy (current configuration remains running): %w", err)
 	}
@@ -118,29 +157,6 @@ func (c *Core) PreparePolicy(raw []byte) (*PolicyUpdate, error) {
 		// rule-set. Re-evaluating stored metadata would invent another router.
 		update.impact.all = true
 	} else {
-		changed := changedOutboundTags(applied.Outbounds, options.Outbounds)
-		if previousDefault := current.outbound.Default(); previousDefault != nil && previousDefault.Tag() != p.outbound.Default().Tag() {
-			changed[previousDefault.Tag()] = true
-		}
-		// Closing a changed detour also invalidates selectors and other users of
-		// it, even when their visible outbound tag itself did not change.
-		for more := true; more; {
-			more = false
-			for _, manager := range []*policyRuntime{current, p} {
-				for _, outbound := range manager.outbound.Outbounds() {
-					if changed[outbound.Tag()] {
-						continue
-					}
-					for _, dependency := range outbound.Dependencies() {
-						if changed[dependency] {
-							changed[outbound.Tag()] = true
-							more = true
-							break
-						}
-					}
-				}
-			}
-		}
 		update.impact.tags = changed
 	}
 	return update, nil
@@ -233,4 +249,35 @@ func changedOutboundTags(before, after []option.Outbound) map[string]bool {
 		changed[tag] = true
 	}
 	return changed
+}
+
+// Include direct and transitive users of each changed detour, even when a
+// dependency only exists in the old graph. Visit each affected tag once.
+func includeDependentOutbounds(changed map[string]bool, current, next *policyRuntime) {
+	if previous := current.outbound.Default(); previous != nil && previous.Tag() != next.outbound.Default().Tag() {
+		changed[previous.Tag()] = true
+	}
+	if len(changed) == 0 {
+		return
+	}
+	dependents := make(map[string][]string)
+	for _, policy := range []*policyRuntime{current, next} {
+		for _, outbound := range policy.outbound.Outbounds() {
+			for _, dependency := range outbound.Dependencies() {
+				dependents[dependency] = append(dependents[dependency], outbound.Tag())
+			}
+		}
+	}
+	queue := make([]string, 0, len(changed))
+	for tag := range changed {
+		queue = append(queue, tag)
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, tag := range dependents[queue[i]] {
+			if !changed[tag] {
+				changed[tag] = true
+				queue = append(queue, tag)
+			}
+		}
+	}
 }

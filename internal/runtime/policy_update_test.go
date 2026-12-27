@@ -11,8 +11,10 @@ import (
 
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 )
 
 func policyTestConfig(answer, timeout string) []byte {
@@ -144,6 +146,106 @@ func TestPolicyDNSReloadPreservesBusinessConnections(t *testing.T) {
 	}
 	policyDNSAnswer(t, c, "192.0.2.2")
 	policyEcho(t, conn)
+}
+
+func TestPolicyRejectsStaleCommit(t *testing.T) {
+	for _, answer := range []string{"192.0.2.1", "192.0.2.3"} {
+		t.Run(answer, func(t *testing.T) {
+			c := policyTestCore(t)
+			conn := policyTestConnection(t, c, "alice")
+			stale, err := c.PreparePolicy(policyTestConfig(answer, "5s"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stale.Abort()
+			active := policyTestConfig("192.0.2.2", "5s")
+			next, err := c.PreparePolicy(active)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer next.Abort()
+			if err := next.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := stale.Commit(); err == nil || stale.Commit() != err {
+				t.Fatal("stale policy commit must consistently fail")
+			}
+			if stale.runtime != nil && !stale.runtime.closed.Load() {
+				t.Error("stale candidate leaked")
+			}
+			policyDNSAnswer(t, c, "192.0.2.2")
+			policyEcho(t, conn)
+			unchanged, err := c.PreparePolicy(active)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unchanged.Abort()
+			if unchanged.runtime != nil {
+				t.Fatal("applied options disagree with the live policy")
+			}
+		})
+	}
+}
+
+func TestPolicyProbeHistoryIsIsolated(t *testing.T) {
+	c := policyTestCore(t)
+	current := service.PtrFromContext[urltest.HistoryStorage](c.GetInstance().policy.current.runtime.ctx)
+	current.StoreURLTestHistory("a", &adapter.URLTestHistory{Delay: 10})
+	current.StoreURLTestHistory("b", &adapter.URLTestHistory{Delay: 20})
+	update, err := c.PreparePolicy(policyTestConfig("192.0.2.2", "6s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer update.Abort()
+	candidate := service.PtrFromContext[urltest.HistoryStorage](update.runtime.ctx)
+	if candidate == current {
+		t.Fatal("candidate shares active probe history and subscriptions")
+	}
+	if candidate.LoadURLTestHistory("a") != nil {
+		t.Error("changed outbound inherited an old probe result")
+	}
+	if sample := candidate.LoadURLTestHistory("b"); sample == nil || sample.Delay != 20 {
+		t.Error("unchanged outbound lost its probe result")
+	}
+	candidate.DeleteURLTestHistory("b")
+	update.Abort()
+	if current.LoadURLTestHistory("b") == nil {
+		t.Fatal("abandoned reload changed active probe history")
+	}
+}
+
+func TestPolicyProbeHistoryFollowsDetours(t *testing.T) {
+	config := func(timeout string) []byte {
+		return []byte(fmt.Sprintf(`{"log":{"level":"error"},"outbounds":[
+			{"type":"socks","tag":"outer","server":"192.0.2.3","server_port":1080,"detour":"middle"},
+			{"type":"socks","tag":"middle","server":"192.0.2.2","server_port":1080,"detour":"base"},
+			{"type":"direct","tag":"base","connect_timeout":%q},
+			{"type":"direct","tag":"other"}
+		]}`, timeout))
+	}
+	c := NewCore()
+	if err := c.Start(config("5s")); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	active := service.PtrFromContext[urltest.HistoryStorage](c.GetInstance().policy.current.runtime.ctx)
+	for _, tag := range []string{"outer", "middle", "base", "other"} {
+		active.StoreURLTestHistory(tag, &adapter.URLTestHistory{Delay: 30})
+	}
+	update, err := c.PreparePolicy(config("6s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer update.Abort()
+	candidate := service.PtrFromContext[urltest.HistoryStorage](update.runtime.ctx)
+	for _, tag := range []string{"outer", "middle", "base"} {
+		if !update.impact.matches(tag) || candidate.LoadURLTestHistory(tag) != nil {
+			t.Errorf("changed path %q must invalidate both connections and probe history", tag)
+		}
+	}
+	if update.impact.matches("other") || candidate.LoadURLTestHistory("other") == nil {
+		t.Error("unrelated path lost connections or history")
+	}
 }
 
 // A candidate's interface monitor can reset networking before publication.

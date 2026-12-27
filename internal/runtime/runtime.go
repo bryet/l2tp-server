@@ -7,11 +7,13 @@ import (
 
 	"github.com/sagernet/sing-box/option"
 	_ "github.com/sagernet/sing-box/transport/v2rayquic"
+	"github.com/sagernet/sing/common/json"
 )
 
-// Core owns the running sing-box instance. The caller serializes Start, Stop,
-// and policy changes; health reads never observe a partially started box.
+// Core serializes Start and Stop separately from health reads, which only
+// observe a fully started box.
 type Core struct {
+	lifecycle sync.Mutex
 	mu        sync.RWMutex
 	isRunning bool
 	instance  *Box
@@ -71,10 +73,25 @@ func (c *Core) Start(raw []byte) error { return c.start(raw, false) }
 // StartServer requires an explicit L2TP inbound in the standalone config.
 func (c *Core) StartServer(raw []byte) error { return c.start(raw, true) }
 
-func (c *Core) start(raw []byte, requireInbound bool) error {
+// Options.UnmarshalJSONContext reads one value from a stream. Validate the
+// entire file with sing's decoder so comments work but a second value fails.
+func (c *Core) decodeOptions(raw []byte) (option.Options, error) {
 	var opt option.Options
-	if err := opt.UnmarshalJSONContext(c.ctx, raw); err != nil {
-		return fmt.Errorf("unmarshal config: %w", err)
+	if err := json.UnmarshalContext(c.ctx, raw, &opt); err != nil {
+		return option.Options{}, fmt.Errorf("unmarshal config: %w", err)
+	}
+	return opt, nil
+}
+
+func (c *Core) start(raw []byte, requireInbound bool) error {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.GetInstance() != nil {
+		return fmt.Errorf("sing-box is already running")
+	}
+	opt, err := c.decodeOptions(raw)
+	if err != nil {
+		return err
 	}
 	if requireInbound && len(opt.Inbounds) == 0 {
 		return fmt.Errorf("configuration must contain an L2TP inbound")
@@ -94,6 +111,8 @@ func (c *Core) start(raw []byte, requireInbound bool) error {
 }
 
 func (c *Core) Stop() error {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
 	c.mu.Lock()
 	instance := c.instance
 	c.instance = nil

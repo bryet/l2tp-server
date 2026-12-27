@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"time"
 
@@ -39,6 +40,7 @@ type Box struct {
 	policy              *policyRouter
 	applied             option.Options
 	networkScope        *adapter.Scope
+	internalScope       *adapter.Scope
 	createdAt           time.Time
 	logFactory          log.Factory
 	logger              log.ContextLogger
@@ -105,13 +107,14 @@ func Context(
 	return ctx
 }
 
-func NewBox(options Options) (*Box, error) {
+func NewBox(options Options) (_ *Box, err error) {
 	createdAt := time.Now()
 	ctx := options.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = service.ContextWithDefaultRegistry(ctx)
+	// Do not leave a failed or stopped box's services in the caller's registry.
+	ctx = service.ExtendContext(service.ContextWithDefaultRegistry(ctx))
 
 	endpointRegistry := service.FromContext[adapter.EndpointRegistry](ctx)
 	inboundRegistry := service.FromContext[adapter.InboundRegistry](ctx)
@@ -162,6 +165,20 @@ func NewBox(options Options) (*Box, error) {
 	if err != nil {
 		return nil, E.Cause(err, "create log factory")
 	}
+	scope := adapter.NewScope(ctx, logFactory.Logger())
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, scope.Close())
+		}
+	}()
+	ctx = scope.Context()
+	// Register owners before constructors can fail. Close in reverse order:
+	// listeners first, then policies, internal services, network and logger.
+	scope.Add(logFactory.Close)
+	networkScope := adapter.NewScope(ctx, logFactory.Logger())
+	scope.Add(networkScope.Close)
+	internalScope := adapter.NewScope(ctx, logFactory.Logger())
+	scope.Add(internalScope.Close)
 	service.MustRegister[log.Factory](ctx, logFactory)
 
 	var internalServices []adapter.LifecycleService
@@ -197,16 +214,24 @@ func NewBox(options Options) (*Box, error) {
 	service.MustRegister[adapter.DNSTransportManager](ctx, dnsTransportManager)
 	service.MustRegister[adapter.ServiceManager](ctx, serviceManager)
 	service.MustRegister[adapter.CertificateProviderManager](ctx, certificateProviderManager)
-	dnsRouter, err := dns.NewRouter(ctx, logFactory, dnsOptions)
+	initialPolicy := newPolicyRuntime(ctx, logFactory.Logger())
+	dispatcher := &policyRouter{current: initialPolicy.generation, all: []*policyGeneration{initialPolicy.generation}}
+	scope.Add(dispatcher.shutdown)
+	initialPolicy.transports = dnsTransportManager
+	initialPolicy.outbound = outboundManager
+	dnsTransportManager.Prepare(initialPolicy.own("dns-transport", dnsTransportManager))
+	dnsRouter, err := dns.NewRouter(initialPolicy.ctx, logFactory, dnsOptions)
 	if err != nil {
 		return nil, E.Cause(err, "initialize DNS router")
 	}
-	initialPolicy := &policyRuntime{ctx: ctx, dns: dnsRouter, transports: dnsTransportManager, outbound: outboundManager, logger: logFactory.Logger(), scope: adapter.NewScope(ctx, logFactory.Logger())}
-	initialPolicy.generation = &policyGeneration{runtime: initialPolicy}
-	initialDNS := &policyDNS{DNSRouter: dnsRouter, generation: initialPolicy.generation}
+	initialPolicy.dns = dnsRouter
+	initialPolicy.own("dns-router", dnsRouter)
+	initialDNS := &policyDNS{DNSRouter: dnsRouter, generation: initialPolicy.generation, policy: dispatcher}
 	service.MustRegister[adapter.DNSRouter](ctx, initialDNS)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
-	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
+	connectionManager := route.NewConnectionManager(initialPolicy.ctx, logFactory.NewLogger("connection"))
+	initialPolicy.own("connection", connectionManager).Add(func() error { connectionManager.CloseAll(); return nil })
+	outboundManager.Prepare(initialPolicy.own("outbound", outboundManager))
 	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
 	networkManager, err := route.NewNetworkManager(ctx, logFactory.NewLogger("network"), routeOptions, dnsOptions)
 	if err != nil {
@@ -214,16 +239,17 @@ func NewBox(options Options) (*Box, error) {
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
-	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
+	httpClientManager := httpclient.NewManager(initialPolicy.ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
+	initialPolicy.own(httpClientManager.Name(), httpClientManager)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
 	httpClientService := adapter.LifecycleService(httpClientManager)
-	router := route.NewRouter(ctx, logFactory, routeOptions, dnsOptions)
+	router := route.NewRouter(initialPolicy.ctx, logFactory, routeOptions, dnsOptions)
 	initialPolicy.router = router
+	initialPolicy.ownRouter(routeOptions.RuleSet)
 	initialPolicy.network = networkManager
 	initialPolicy.connection = connectionManager
 	initialPolicy.http = httpClientService
-	dispatcher := &policyRouter{Router: router, current: initialPolicy.generation, all: []*policyGeneration{initialPolicy.generation}}
-	initialDNS.policy = dispatcher
+	dispatcher.Router = router
 	accessCtx := service.ExtendContext(ctx)
 	service.MustRegister[adapter.Router](accessCtx, dispatcher)
 	service.MustRegister[adapter.DNSRouter](accessCtx, &accessDNS{DNSRouter: dnsRouter, policy: dispatcher})
@@ -232,8 +258,9 @@ func NewBox(options Options) (*Box, error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
-	referenceManager := route.NewReferenceManager(ctx, logFactory.NewLogger("reference"), options.Options)
+	referenceManager := route.NewReferenceManager(initialPolicy.ctx, logFactory.NewLogger("reference"), options.Options)
 	initialPolicy.reference = referenceManager
+	initialPolicy.own(referenceManager.Name(), referenceManager)
 	ntpOptions := common.PtrValueOrDefault(options.NTP)
 	var timeService *tls.TimeServiceWrapper
 	if ntpOptions.Enabled {
@@ -248,7 +275,7 @@ func NewBox(options Options) (*Box, error) {
 			tag = F.ToString(i)
 		}
 		err = dnsTransportManager.Create(
-			ctx,
+			initialPolicy.ctx,
 			logFactory.NewLogger(F.ToString("dns/", transportOptions.Type, "[", tag, "]")),
 			tag,
 			transportOptions.Type,
@@ -332,7 +359,7 @@ func NewBox(options Options) (*Box, error) {
 		} else {
 			tag = F.ToString(i)
 		}
-		outboundCtx := ctx
+		outboundCtx := initialPolicy.ctx
 		if tag != "" {
 			// TODO: remove this
 			outboundCtx = adapter.WithContext(outboundCtx, &adapter.InboundContext{
@@ -371,7 +398,7 @@ func NewBox(options Options) (*Box, error) {
 	}
 	outboundManager.Initialize(func() (adapter.Outbound, error) {
 		return direct.NewOutbound(
-			ctx,
+			initialPolicy.ctx,
 			router,
 			logFactory.NewLogger("outbound/direct"),
 			"direct",
@@ -380,7 +407,7 @@ func NewBox(options Options) (*Box, error) {
 	})
 	dnsTransportManager.Initialize(func() (adapter.DNSTransport, error) {
 		return dnsTransportRegistry.CreateDNSTransport(
-			ctx,
+			initialPolicy.ctx,
 			logFactory.NewLogger("dns/local"),
 			"local",
 			C.DNSTypeLocal,
@@ -391,7 +418,7 @@ func NewBox(options Options) (*Box, error) {
 		deprecated.Report(ctx, deprecated.OptionImplicitDefaultHTTPClient)
 		var httpClientOptions option.HTTPClientOptions
 		httpClientOptions.DefaultOutbound = true
-		return httpclient.NewTransport(ctx, logFactory.NewLogger("httpclient"), "", httpClientOptions)
+		return httpclient.NewTransport(initialPolicy.ctx, logFactory.NewLogger("httpclient"), "", httpClientOptions)
 	})
 	if platformInterface != nil {
 		err = platformInterface.Initialize(networkManager)
@@ -433,7 +460,8 @@ func NewBox(options Options) (*Box, error) {
 		ctx:                 ctx,
 		policy:              dispatcher,
 		applied:             options.Options,
-		networkScope:        adapter.NewScope(ctx, logFactory.Logger()),
+		networkScope:        networkScope,
+		internalScope:       internalScope,
 		network:             networkManager,
 		endpoint:            endpointManager,
 		inbound:             inboundManager,
@@ -452,15 +480,14 @@ func NewBox(options Options) (*Box, error) {
 		internalService:     internalServices,
 		sessionTracker:      sessionTracker,
 		ntpService:          ntpService,
-		scope:               adapter.NewScope(ctx, logFactory.Logger()),
+		scope:               scope,
 	}, nil
 }
 
 func (s *Box) PreStart() error {
 	err := s.preStart()
 	if err != nil {
-		s.Close()
-		return err
+		return errors.Join(err, s.Close())
 	}
 	s.logger.Info("sing-box pre-started (", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
 	return nil
@@ -469,8 +496,7 @@ func (s *Box) PreStart() error {
 func (s *Box) Start() error {
 	err := s.start()
 	if err != nil {
-		s.Close()
-		return err
+		return errors.Join(err, s.Close())
 	}
 	s.logger.Info("sing-box started (", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
 	return nil
@@ -490,7 +516,10 @@ func (s *Box) startComponents(stage adapter.StartStage, components ...boxCompone
 			// every policy and closes only when the whole box is stopped.
 			scope = s.networkScope
 		case s.outbound, s.dnsTransport, s.dnsRouter, s.connection, s.router, s.httpClientService, s.referenceManager:
-			scope = s.policy.current.runtime.scope
+			if err := s.policy.current.runtime.startComponents(stage, component); err != nil {
+				return err
+			}
+			continue
 		}
 		err := scope.Start(component.name, component.lifecycle, stage)
 		if err != nil {
@@ -502,7 +531,7 @@ func (s *Box) startComponents(stage adapter.StartStage, components ...boxCompone
 
 func (s *Box) startInternalServices(stage adapter.StartStage) error {
 	for _, lifecycleService := range s.internalService {
-		err := s.scope.Start(lifecycleService.Name(), lifecycleService, stage)
+		err := s.internalScope.Start(lifecycleService.Name(), lifecycleService, stage)
 		if err != nil {
 			return err
 		}
@@ -518,15 +547,10 @@ func (s *Box) preStart() error {
 	if err != nil {
 		return E.Cause(err, "start logger")
 	}
-	s.scope.Add(s.logFactory.Close)
-	// Scope callbacks close in reverse order: access first, policies next,
-	// internal dependencies and the long-lived network last.
-	s.scope.Add(s.networkScope.Close)
 	err = s.startInternalServices(adapter.StartStateInitialize) // certificate store, netns, cache-file
 	if err != nil {
 		return err
 	}
-	s.scope.Add(s.policy.shutdown)
 	err = s.startComponents(adapter.StartStateInitialize,
 		boxComponent{"network", s.network},
 		boxComponent{"dns-transport", s.dnsTransport},
@@ -542,6 +566,9 @@ func (s *Box) preStart() error {
 		boxComponent{"service", s.service},
 	)
 	if err != nil {
+		return err
+	}
+	if err = s.policy.current.runtime.validateRouteTargets(); err != nil {
 		return err
 	}
 	err = s.startComponents(adapter.StartStateStart,

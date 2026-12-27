@@ -11,6 +11,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/httpclient"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/log"
@@ -45,6 +46,43 @@ type policyRuntime struct {
 	networkInitializing bool
 	routerInitializing  bool
 	rulesStarting       bool
+}
+
+func newPolicyRuntime(ctx context.Context, logger log.ContextLogger) *policyRuntime {
+	p := &policyRuntime{logger: logger, scope: adapter.NewScope(ctx, logger)}
+	p.ctx = p.scope.Context()
+	p.components = make(map[adapter.Lifecycle]*adapter.Scope)
+	p.scope.Add(p.closeOwned)
+	p.generation = &policyGeneration{runtime: p}
+	return p
+}
+
+// Before the corresponding start stage, the native router has not yet
+// registered cleanup for rules and rule sets created by Initialize.
+func (p *policyRuntime) ownRouter(ruleSets []option.RuleSet) {
+	p.own("router", p.router).Add(func() error {
+		var cleanupErr error
+		if !p.rulesStarting {
+			for _, rule := range p.router.Rules() {
+				cleanupErr = errors.Join(cleanupErr, rule.Close())
+			}
+		}
+		if !p.routerInitializing {
+			closed := make(map[string]bool)
+			for _, options := range ruleSets {
+				for _, tag := range options.Tag {
+					if closed[tag] {
+						continue
+					}
+					if ruleSet, found := p.router.RuleSet(tag); found {
+						closed[tag] = true
+						cleanupErr = errors.Join(cleanupErr, ruleSet.Close())
+					}
+				}
+			}
+		}
+		return cleanupErr
+	})
 }
 
 // Register ownership in construction order, before any subsequent operation
@@ -104,16 +142,29 @@ func (p *policyRuntime) startComponents(stage adapter.StartStage, components ...
 	return nil
 }
 
-func (b *Box) preparePolicy(options option.Options) (p *policyRuntime, err error) {
+func copyProbeHistory(history *urltest.HistoryStorage, current *policyRuntime, changed map[string]bool) {
+	old := service.PtrFromContext[urltest.HistoryStorage](current.ctx)
+	for _, outbound := range current.outbound.Outbounds() {
+		tag := outbound.Tag()
+		if changed[tag] {
+			continue
+		}
+		if sample := old.LoadURLTestHistory(tag); sample != nil {
+			copied := *sample
+			history.StoreURLTestHistory(tag, &copied)
+		}
+	}
+}
+
+func (b *Box) preparePolicy(options option.Options, current *policyRuntime, changed map[string]bool) (p *policyRuntime, err error) {
 	// ExtendContext copies the registry; candidate dependencies never replace
 	// those of the policy that is still serving traffic.
-	ctx := service.ExtendContext(b.ctx)
-	p = &policyRuntime{ctx: ctx, logger: b.logger, scope: adapter.NewScope(ctx, b.logger)}
-	ctx = p.scope.Context()
-	p.ctx = ctx
-	p.components = make(map[adapter.Lifecycle]*adapter.Scope)
-	p.scope.Add(p.closeOwned)
-	p.generation = &policyGeneration{runtime: p}
+	p = newPolicyRuntime(service.ExtendContext(b.ctx), b.logger)
+	ctx := p.ctx
+	// Do not share subscriptions or writes with the running policy.
+	history := urltest.NewHistoryStorage()
+	service.MustRegisterPtr(ctx, history)
+	p.scope.Add(history.Close)
 	defer func() {
 		if err != nil {
 			p.close()
@@ -157,29 +208,7 @@ func (b *Box) preparePolicy(options option.Options) (p *policyRuntime, err error
 	p.own(h.Name(), h)
 	service.MustRegister[adapter.HTTPClientManager](ctx, h)
 	p.router = route.NewRouter(ctx, f, r, d)
-	p.own("router", p.router).Add(func() error {
-		var cleanupErr error
-		if !p.rulesStarting {
-			for _, rule := range p.router.Rules() {
-				cleanupErr = errors.Join(cleanupErr, rule.Close())
-			}
-		}
-		if !p.routerInitializing {
-			closed := make(map[string]bool)
-			for _, options := range r.RuleSet {
-				for _, tag := range options.Tag {
-					if closed[tag] {
-						continue
-					}
-					if ruleSet, found := p.router.RuleSet(tag); found {
-						closed[tag] = true
-						cleanupErr = errors.Join(cleanupErr, ruleSet.Close())
-					}
-				}
-			}
-		}
-		return cleanupErr
-	})
+	p.ownRouter(r.RuleSet)
 	service.MustRegister[adapter.Router](ctx, p.router)
 	if err = p.router.Initialize(r.Rules, r.RuleSet); err != nil {
 		return p, err
@@ -236,6 +265,13 @@ func (b *Box) preparePolicy(options option.Options) (p *policyRuntime, err error
 	); err != nil {
 		return p, err
 	}
+	if err = p.validateRouteTargets(); err != nil {
+		return p, err
+	}
+	// Both managers have resolved their defaults. Reuse only samples whose
+	// entire path is unchanged, before groups start selecting outbounds.
+	includeDependentOutbounds(changed, current, p)
+	copyProbeHistory(history, current, changed)
 	for _, stage := range []adapter.StartStage{adapter.StartStateStart, adapter.StartStatePostStart, adapter.StartStateStarted} {
 		if err = p.startComponents(stage,
 			boxComponent{"outbound", p.outbound},
@@ -250,7 +286,13 @@ func (b *Box) preparePolicy(options option.Options) (p *policyRuntime, err error
 			return p, err
 		}
 	}
-	for _, rule := range p.router.Rules() {
+	return p, nil
+}
+
+// Initialization resolves default outbounds and endpoints. Check the same
+// targets on cold start and reload before starting any listeners or probes.
+func (p *policyRuntime) validateRouteTargets() error {
+	for i, rule := range p.router.Rules() {
 		var target string
 		switch action := rule.Action().(type) {
 		case *R.RuleActionRoute:
@@ -260,12 +302,12 @@ func (b *Box) preparePolicy(options option.Options) (p *policyRuntime, err error
 		}
 		if target != "" {
 			if _, found := p.outbound.Outbound(target); !found {
-				return p, fmt.Errorf("route references missing outbound %q", target)
+				return fmt.Errorf("route rule[%d] references missing outbound %q", i, target)
 			}
 		}
 	}
 	if p.outbound.Default() == nil {
-		return p, errors.New("missing default outbound")
+		return errors.New("missing default outbound")
 	}
-	return p, nil
+	return nil
 }

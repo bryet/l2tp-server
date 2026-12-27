@@ -88,6 +88,13 @@ func TestRetiredPolicyRejectsLateRoutesAndDrains(t *testing.T) {
 	}
 }
 
+func commitTestPolicy(r *policyRouter, candidate *policyRuntime) error {
+	r.mu.Lock()
+	base := r.current
+	r.mu.Unlock()
+	return (&PolicyUpdate{box: &Box{policy: r}, base: base, runtime: candidate}).Commit()
+}
+
 func TestPolicyConcurrentSessionPublicationAndRetirement(t *testing.T) {
 	p := &policyRuntime{}
 	g := &policyGeneration{runtime: p}

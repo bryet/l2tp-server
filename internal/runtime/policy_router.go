@@ -111,43 +111,16 @@ type policyRouter struct {
 func (r *policyRouter) acquire() *policyGeneration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.acquireLocked()
+}
+
+func (r *policyRouter) acquireLocked() *policyGeneration {
 	g := r.current
 	if r.stopped || g == nil {
 		return nil
 	}
 	g.acquire()
 	return g
-}
-
-func (r *policyRouter) publish(g *policyGeneration, impact policyImpact) error {
-	r.mu.Lock()
-	if r.stopped {
-		r.mu.Unlock()
-		_ = g.runtime.close()
-		return net.ErrClosed
-	}
-	previous := append([]*policyGeneration(nil), r.all...)
-	r.current = g
-	r.all = append(r.all, g)
-	r.mu.Unlock()
-	// Also invalidate affected connections retained by earlier DNS-only updates.
-	for _, old := range previous {
-		old.retire(impact)
-	}
-	r.mu.Lock()
-	live := r.all[:0]
-	for _, old := range r.all {
-		old.mu.Lock()
-		keep := !old.runtime.closed.Load()
-		old.mu.Unlock()
-		if keep {
-			live = append(live, old)
-		}
-	}
-	clear(r.all[len(live):])
-	r.all = live
-	r.mu.Unlock()
-	return nil
 }
 
 func (r *policyRouter) shutdown() error {

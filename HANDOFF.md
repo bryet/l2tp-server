@@ -1,48 +1,42 @@
-# l2tp-server 会话交接记录
-
-本轮继续审查 Linux GRO、聚合报文交付和隧道流量统计，已完成下列修复和优化。
+# 项目风险审查与修复交接
 
 ## 当前总目标与验收标准
 
-保持协议、路由、MTU、GSO 和流量整形语义，以回归测试或基准验证数据面优化，通过全仓测试、静态检查、竞态测试和 Darwin ARM64 编译检查后提交到本地 `main`，不推送远端。
+用户要求阅读 AGENTS.md 后继续项目风险审查并修复。本轮因达到 80 次调用预警线自动交接。目标是验证最后的多层出站变更修复在完整运行环境中生效，不破坏正常连接、拨号及停机，并对多轮重载后的资源释放做一次有界的回归检查。以普通、竞态、隔离集成测试通过且没有可复现的资源持续增长为通过条件。
 
 ## 已完成改动清单
 
-- `2a26417` 在 `dataplane/gro_linux.go` 的 `groGroup.flush` 记录 TUN 写失败丢失的内层包数。单包记 1，合并帧按段数计。认证接收计数保持不变。
-- `4947780` 在 `dataplane/gro_linux.go` 的 `coalescible` 提前识别 TCP 选项、ECE、CWR 和扩展位。先写出同流已暂存数据，再原样交付这些包，省去无效校验、分组和复制。仍对所有可能合并的段验证 TCP 校验和。
-- `4947780` 在 `dataplane/pump.go` 和 `dataplane/gro_linux.go` 共用 `writeInbound`。MultiTunnel 单个内层包写失败后继续交付其余包。测试和基准在 `dataplane/gro_linux_test.go`、`dataplane/gro_multi_linux_test.go`。
-- `dataplane/gro_linux.go` 将入站隧道身份纳入 GRO 分组匹配。不同隧道即使携带相同的内层四元组和连续 TCP 段，也保持独立交付。分组清空时释放隧道引用。
-- `dataplane/gro_linux_test.go` 新增 `TestGROKeepsTunnelsApart`，覆盖两个隧道交错发送相同内层流时禁止跨隧道合并。
-- `dataplane/pump.go` 的 `Stats` 和 `RemoveTunnel` 用已有的 `mu` 保护活跃与已移除隧道的计数转移，删除 `retiredMu`。`dataplane/counters_test.go` 新增并发移除回归测试。
-- 前几轮已完成路由及 MTU、入站时间戳、入站绑定查找、GSO 整形旁路、GRO 空组重建（`1aed58e`）和分块校验和（`a1f98d3`）优化。
+- internal/runtime/runtime.go 的 decodeOptions、start、Stop 统一整份配置解析，串行启停并拒绝二次启动。internal/runtime/box.go 和 policy_runtime.go 共用策略资源管理，隔离服务注册表，启动失败或关闭时释放已构造资源，统一检查路由出站。
+- internal/runtime/policy_update.go、policy_router.go 将当前版本及配置同步读写，拒绝过期提交并清理候选。policy_runtime.go 隔离 URLTest 测速历史和订阅。最新一步把 includeDependentOutbounds 提前到默认出站已解析、探测尚未启动的阶段，按新旧出站依赖关系传播受影响的标签，再由 copyProbeHistory 只复制未受影响的记录。
+- internal/runtime/config_test.go、policy_construction_test.go、policy_lifecycle_test.go、policy_shutdown_test.go、policy_update_test.go 增加回归测试并适配发布逻辑。doc/usage/l2tp.md 补充配置错误处理说明。
+- 开始时 main 为 78ac83a，工作区已有大量变动，无暂存。本次首次交接只提交本线程修改及 HANDOFF.md。混合文件按改动块区分，保留先前未提交的策略回收实现、相关测试以及文档首段。发布函数移动后，原先未提交的 owner 赋值和清理变更部分会体现在 policy_update.go。不要将这些遗留差异当成新任务待提交文件。最终以 git status 和最近提交为准。
 
 ## 已运行验证与真实结果
 
-- 修复前 GRO 写失败报 `tun_write drops = 0, want 1` 和 `tun_write drops = 0, want 3`。扩展标志测试报 `got 0 plain writes, want 3`。聚合报文首包写失败时两种入站路径都跳过了第二包。修复后定向测试连续 5 轮通过。
-- 静止流量下并发移除 128 条隧道，旧实现 20 轮中 13 轮出现统计短暂回退。修复后 `TestPumpStatsDuringTunnelRemoval` 普通模式 100 轮和竞态模式 20 轮均通过。
-- 新增回归测试前实现会把两个隧道的相同流合并成一个 GSO 写入，出现 `got 0 plain writes, want 2 separate tunnel deliveries`。加入隧道身份后 `TestGROKeepsTunnelsApart` 及全部 GRO 测试通过。
-- `go test -count=1 ./...` 和 `CGO_ENABLED=1 go test -race -count=1 ./...` 各 16 个包通过。`go vet ./...`、`GOOS=darwin GOARCH=arm64 go test -c ./dataplane` 和 `git diff --check` 通过。
-- 当前改动后重新运行 `go test -count=1 ./...`、`go test -race -count=1 ./...`、`go vet ./...`、`GOOS=darwin GOARCH=arm64 go test -c ./dataplane`、`go test ./dataplane -run '^TestGROAllocs$' -count=1` 和 `git diff --check`，均通过。GRO 基准 3 轮的普通批次约 15.4 µs，TCP 时间戳旁路约 4.1 µs，均为 0 B/op、0 allocs/op。
-- Linux ARM64 固定同一 CPU，比较 `2a26417` 和 `4947780` 的 GRO 路径，交替各跑 8 轮，每项每轮 300 ms，每批 32 段、每段载荷 1400 字节。以下为每批中位数，前后均为 0 B/op、0 allocs/op。
-
-| 基准 | 优化前 | 优化后 |
-| --- | ---: | ---: |
-| `BenchmarkGROTimestampBatch` | 14.46 µs | 3.81 µs |
-| `BenchmarkGROInboundBatch` | 15.31 µs | 15.12 µs |
+- 最后一步前，按 README 标签及跳过规则执行 go vet ./...、go test ./...、go test -race ./...，16 个包均通过。定向竞态回归 20 轮通过。按 doc/testing.md 隔离部署的 TestL2TPFullPipeline、TestSessionStackICMPRealPingPort、TestCloseUnblocksARealTUNRead 普通和竞态模式都通过。
+- Linux ARM64、AMD64 静态编译成功。ARM64 在临时网络命名空间做进程测试，错误配置启动和 SIGHUP 拒绝，3 次有效重载成功，SIGTERM 退出码为 0，两个监听端口均可重新绑定。此前临时文件已清理。
+- 最新追加的 TestPolicyProbeHistoryFollowsDetours 在修复前失败，报错为 changed path "outer" must invalidate both connections and probe history 及 middle 同样报错。修复后 TestPolicy 系列通过，测速、选择性重载、并发和过期提交定向竞态测试连续 10 轮通过。go vet 的 internal/runtime 包、跳过特权集成项后 internal/runtime、cmd/l2tp、internal/manager 的 -race 测试和 git diff --check 通过。
+- 最后一次多层出站代码调整后尚未重跑完整 16 包及隔离拨号。以上验证针对带有先前未提交改动的实际工作区。Go 环境提示 GOPATH 与 GOROOT 相同，不影响上述结果。未复测爱快硬件或固件。
 
 ## 未完成事项与下一步第一条指令
 
-本轮验收已完成。若继续审查，先执行
+1. 按 AGENTS.md 检查用量并核对工作区及最近提交后，执行以下命令验证最终工作树。不要重复编写已通过的修复。
 
 ```bash
-git status --short --branch && git log -3 --oneline --decorate
+set -eu
+export GOWORK=off
+tags='with_quic,with_grpc,with_utls,with_acme,with_gvisor,with_tailscale,with_openconnect,with_openvpn,badlinkname,tfogo_checklinkname0'
+skip='^(TestL2TPFullPipeline|TestSessionStackICMPRealPingPort|TestCloseUnblocksARealTUNRead)$'
+go vet -mod=readonly -tags "$tags" ./...
+go test -mod=readonly -tags "$tags" -ldflags '-checklinkname=0' -count=1 -skip "$skip" ./...
+go test -mod=readonly -race -tags "$tags" -ldflags '-checklinkname=0' -count=1 -skip "$skip" ./...
 ```
 
-核对上述文件与提交后选择下一项可测试的改动，避免重复已有优化。
+2. 按 doc/testing.md 用 unshare --net 重跑完整拨号及 ICMP，另将 dataplane 编成测试程序，在同一隔离环境执行真实 TUN 关闭测试。不要在宿主网络直接运行。用临时测试或单独的新测试文件，在本地 hosts DNS 配置下对成功提交、候选放弃、错误配置交替多轮执行，确认旧策略排空后代数稳定、停止后文件描述符与协程可回收。区分运行时预热与持续增长。
+3. 有可复现异常则定位并修复、补回归测试。通过后报告本轮实际结果并完成，不无限延长审查。若由调度器启动，按 AGENTS.md 后台规则回复，不自行提交或重启调度。
 
 ## 关键约束与已排雷结论
 
-- 保持本地 `main`，不切换分支、不推送。本轮未改动公共接口和 GSO 协商范围。
-- 带选项的 TCP 段原本也无法合并。提前直写时必须维持同流顺序，并保留每个包独有的选项和标志。
-- GRO 分组的隧道身份使用已注册的 `Tunnel` 对象。一个隧道通过多个入站密钥重注册时仍可连续合并，不同隧道不会跨安全关联合并。
-- 基准使用内存设备，未测实际隧道吞吐量。Darwin ARM64 仅交叉编译。Go 提示本机 `GOPATH` 与 `GOROOT` 相同，未修改环境。
+- 每次操作遵从当前根目录 AGENTS.md。用户本次指令是继续项目风险审查，未要求复现旧交接中的爱快 QEMU 专项。先前记录为官方镜像下载受阻，历史归档不能当作本次实测。不改物理网络、宿主路由、外部服务，不推送或切换分支。
+- 保留既有 AGENTS.md、scripts/、README、依赖、UDP、内存设备、流量处理、配置文件读取、策略回收及文档等未提交改动。不要覆盖用户文件、打印凭据或提交无关差异。工作树混合改动与暂存部分的边界见上文。后台调度器拒绝提交本轮开始前已改动的路径，新增测试宜单独建文件。
+- 配置解析保留注释。测速历史和连接失效必须引用一致的多层依赖结果。测试只使用本地样例，不访问实际代理或上游。若临时空间不足，将 GOTMPDIR 设为磁盘上的独立临时目录。

@@ -126,7 +126,7 @@ func TestPolicyConcurrentCommitAndAbort(t *testing.T) {
 	before := option.Options{Route: &option.RouteOptions{Final: "old"}}
 	after := option.Options{Route: &option.RouteOptions{Final: "new"}}
 	b := &Box{policy: r, applied: before}
-	u := &PolicyUpdate{box: b, options: after, runtime: candidate}
+	u := &PolicyUpdate{box: b, base: initial.generation, options: after, runtime: candidate}
 
 	start := make(chan struct{})
 	var workers sync.WaitGroup
@@ -159,6 +159,42 @@ func TestPolicyConcurrentCommitAndAbort(t *testing.T) {
 	}
 }
 
+func TestPolicyConcurrentCommitsHaveOneWinner(t *testing.T) {
+	initial := policyShutdownRuntime(t)
+	r := &policyRouter{current: initial.generation, all: []*policyGeneration{initial.generation}}
+	box := &Box{policy: r}
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	var updates []*PolicyUpdate
+	for _, tag := range []string{"first", "second"} {
+		u := &PolicyUpdate{
+			box: box, base: initial.generation, runtime: policyShutdownRuntime(t),
+			options: option.Options{Route: &option.RouteOptions{Final: tag}},
+		}
+		updates = append(updates, u)
+		workers.Go(func() {
+			<-start
+			_ = u.Commit()
+		})
+	}
+	close(start)
+	workers.Wait()
+	winners := 0
+	for _, u := range updates {
+		if u.Commit() == nil {
+			winners++
+			if r.current != u.runtime.generation || u.runtime.closed.Load() || !sameOptions(box.applied, u.options) {
+				t.Fatal("published generation and options disagree")
+			}
+		} else if !u.runtime.closed.Load() {
+			t.Fatal("losing candidate was not released")
+		}
+	}
+	if winners != 1 || !initial.closed.Load() {
+		t.Fatalf("commits succeeded: %d, previous policy closed: %v", winners, initial.closed.Load())
+	}
+}
+
 func TestPolicyConcurrentShutdownAndPublication(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		initial, candidate := policyShutdownRuntime(t), policyShutdownRuntime(t)
@@ -173,7 +209,7 @@ func TestPolicyConcurrentShutdownAndPublication(t *testing.T) {
 		})
 		workers.Go(func() {
 			<-start
-			if err := r.publish(candidate.generation, policyImpact{}); err != nil && !errors.Is(err, net.ErrClosed) {
+			if err := commitTestPolicy(r, candidate); err != nil && !errors.Is(err, net.ErrClosed) {
 				t.Error(err)
 			}
 		})
