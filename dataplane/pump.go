@@ -397,11 +397,15 @@ func (p *Pump) IdleFor() time.Duration {
 // valid ESP return address). Pass nil on a connected socket where the source is
 // implicit (client mode).
 func (p *Pump) HandleInbound(pkt []byte, from *net.UDPAddr) {
-	if t, c, ok := p.multiTunnelFor(pkt, from); ok {
-		p.handleInboundMulti(t, c, pkt)
+	key, b, ok := p.inboundBinding(pkt, from)
+	if !ok {
 		return
 	}
-	inner, ok := p.decapInbound(pkt, from)
+	if mt, ok := b.t.(MultiTunnel); ok {
+		p.handleInboundMulti(mt, b.c, pkt)
+		return
+	}
+	inner, ok := p.decapInbound(pkt, key, b)
 	if !ok {
 		return
 	}
@@ -413,27 +417,28 @@ func (p *Pump) HandleInbound(pkt []byte, from *net.UDPAddr) {
 	}
 }
 
-// multiTunnelFor resolves an inbound datagram to a MultiTunnel, if its tunnel is
-// one. It is the only extra work an ordinary tunnel pays for the aggregating
-// case: one map lookup that decapInbound would have done anyway.
-func (p *Pump) multiTunnelFor(pkt []byte, from *net.UDPAddr) (MultiTunnel, *TunnelCounters, bool) {
+// inboundBinding demuxes one inbound datagram and resolves its registered
+// tunnel. The binding is returned so ordinary and aggregating tunnels share the
+// same demux, map lookup, and source-address update.
+func (p *Pump) inboundBinding(pkt []byte, from *net.UDPAddr) (uint32, bound, bool) {
 	key, ok := p.demux(pkt)
 	if !ok {
-		return nil, nil, false
+		p.drops[DropNoKey].Add(1)
+		return 0, bound{}, false
 	}
 	p.mu.RLock()
 	b := p.byKey[key]
 	p.mu.RUnlock()
-	mt, ok := b.t.(MultiTunnel)
-	if !ok {
-		return nil, nil, false
+	if b.t == nil {
+		p.drops[DropUnknownKey].Add(1)
+		return key, bound{}, false
 	}
 	if from != nil {
 		if u, ok := b.t.(interface{ SetPeerAddr(*net.UDPAddr) }); ok {
 			u.SetPeerAddr(from)
 		}
 	}
-	return mt, b.c, true
+	return key, b, true
 }
 
 // noteInbound records authenticated inbound activity for the liveness check.
@@ -497,28 +502,10 @@ func (p *Pump) HandleInboundBatch(pkts [][]byte, froms []*net.UDPAddr) {
 	}
 }
 
-// decapInbound demuxes and decapsulates one inbound protected datagram,
-// updating the tunnel's return address from from when given. It accounts for
-// authenticated traffic and returns the inner IP packet and whether there is
-// one to deliver.
-func (p *Pump) decapInbound(pkt []byte, from *net.UDPAddr) ([]byte, bool) {
-	key, ok := p.demux(pkt)
-	if !ok {
-		p.drops[DropNoKey].Add(1)
-		return nil, false // no tunnel key in this packet
-	}
-	p.mu.RLock()
-	b := p.byKey[key]
-	p.mu.RUnlock()
-	if b.t == nil {
-		p.drops[DropUnknownKey].Add(1)
-		return nil, false // unknown key
-	}
-	if from != nil {
-		if u, ok := b.t.(interface{ SetPeerAddr(*net.UDPAddr) }); ok {
-			u.SetPeerAddr(from)
-		}
-	}
+// decapInbound decapsulates one already-resolved inbound datagram. It accounts
+// for authenticated traffic and returns the inner IP packet and whether there
+// is one to deliver.
+func (p *Pump) decapInbound(pkt []byte, key uint32, b bound) ([]byte, bool) {
 	inner, err := b.t.Decapsulate(pkt)
 	if err != nil {
 		p.drops[DropDecapFailed].Add(1)

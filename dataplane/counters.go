@@ -22,7 +22,7 @@ import (
 // already doing -- not a keyed map consulted per packet, which is exactly how
 // counting undoes an allocation-free path.
 //
-//   - Inbound is free. decapInbound already resolves the demux key through
+//   - Inbound is free. inboundBinding already resolves the demux key through
 //     p.byKey, so holding the counters in that map's value costs nothing beyond
 //     the lookup that was there.
 //   - Outbound pays one pointer-keyed map read, inside the RLock it already

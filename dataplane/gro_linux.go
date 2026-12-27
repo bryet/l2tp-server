@@ -99,16 +99,20 @@ func (p *Pump) handleInboundBatchGRO(pkts [][]byte, froms []*net.UDPAddr) bool {
 		if froms != nil {
 			from = froms[i]
 		}
-		if mt, c, ok := p.multiTunnelFor(pkt, from); ok {
+		key, b, ok := p.inboundBinding(pkt, from)
+		if !ok {
+			continue
+		}
+		if mt, ok := b.t.(MultiTunnel); ok {
 			// An aggregated datagram carries several inner packets, so it
 			// cannot go through decapInbound's single-packet return. Deliver
 			// its contents through the same coalescing table as everything
 			// else -- a bulk TCP flow inside an IP-TFS tunnel deserves GRO as
 			// much as one outside it.
-			p.groMulti(t, mt, c, pkt)
+			p.groMulti(t, mt, b.c, pkt)
 			continue
 		}
-		inner, ok := p.decapInbound(pkt, from)
+		inner, ok := p.decapInbound(pkt, key, b)
 		if !ok {
 			continue
 		}
