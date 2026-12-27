@@ -242,6 +242,44 @@ func TestGROShortSegmentClosesGroup(t *testing.T) {
 	}
 }
 
+// A failed write loses every inner packet in the frame, even if GRO
+// combined them into a single TUN write.
+func TestGROCountsFailedWrites(t *testing.T) {
+	segs := validSegments(t, 5, 40_000, tcpFlagACK, 2500, 1000)
+	batch := [][]byte{spiWrap(segs[0]), spiWrap(segs[1]), spiWrap(segs[2])}
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{
+		{"single", 1},
+		{"coalesced", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := groPump(t)
+			writes := 0
+			p.vnetWrite = func([]byte) (int, error) {
+				writes++
+				return 0, net.ErrClosed
+			}
+			p.vnetWriteGSO = func([]byte, []byte) (int, error) {
+				writes++
+				return 0, net.ErrClosed
+			}
+			p.HandleInboundBatch(batch[:tc.n], nil)
+			stats := p.Stats()
+			if writes != 1 {
+				t.Fatalf("got %d TUN writes, want 1", writes)
+			}
+			if got := stats.Drops[DropTUNWrite.String()]; got != uint64(tc.n) {
+				t.Errorf("tun_write drops = %d, want %d", got, tc.n)
+			}
+			if stats.Total.RxPackets != uint64(tc.n) {
+				t.Errorf("authenticated packets = %d, want %d", stats.Total.RxPackets, tc.n)
+			}
+		})
+	}
+}
+
 // discardGSOTUN swallows writes without recording them, so the alloc test
 // measures the GRO path itself rather than a capturing fake.
 type discardGSOTUN struct{}

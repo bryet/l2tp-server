@@ -336,8 +336,11 @@ func (g *groGroup) flush(p *Pump) {
 	}
 	defer func() { g.segs, g.length = 0, 0 }()
 	if g.segs == 1 {
-		if _, err := p.writeTUN(g.buf[:g.length]); err != nil && p.log != nil {
-			p.log.Warnf("dataplane: TUN write failed: %v", err)
+		if _, err := p.writeTUN(g.buf[:g.length]); err != nil {
+			p.drops[DropTUNWrite].Add(1)
+			if p.log != nil {
+				p.log.Warnf("dataplane: TUN write failed: %v", err)
+			}
 		}
 		return
 	}
@@ -361,7 +364,11 @@ func (g *groGroup) flush(p *Pump) {
 		csumStart:  20,
 		csumOffset: 16,
 	})
-	if _, err := p.vnetWriteGSO(hdr, frame); err != nil && p.log != nil {
-		p.log.Warnf("dataplane: TUN GSO write failed: %v", err)
+	if _, err := p.vnetWriteGSO(hdr, frame); err != nil {
+		// Count the lost inner packets, just as we counted them on receipt.
+		p.drops[DropTUNWrite].Add(uint64(g.segs))
+		if p.log != nil {
+			p.log.Warnf("dataplane: TUN GSO write failed: %v", err)
+		}
 	}
 }
