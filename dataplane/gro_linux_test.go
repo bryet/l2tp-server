@@ -10,12 +10,20 @@ import (
 	"testing"
 )
 
-// spiTunnel is a Tunnel whose datagrams are a 4-byte SPI (1) prefix on the
-// inner packet, so SPIDemux routes to it and Decapsulate just strips the
-// prefix — inbound GRO tests then control the exact inner bytes.
-type spiTunnel struct{ peer *net.UDPAddr }
+// spiTunnel is a Tunnel whose datagrams are a 4-byte SPI prefix on the inner
+// packet, so SPIDemux routes to it and Decapsulate just strips the prefix —
+// inbound GRO tests then control the exact inner bytes.
+type spiTunnel struct {
+	key  uint32
+	peer *net.UDPAddr
+}
 
-func (t *spiTunnel) InboundKey() uint32 { return 1 }
+func (t *spiTunnel) InboundKey() uint32 {
+	if t.key == 0 {
+		return 1
+	}
+	return t.key
+}
 func (t *spiTunnel) Routes() []netip.Prefix {
 	return []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
 }
@@ -26,6 +34,10 @@ func (t *spiTunnel) Encapsulate(p []byte) ([]byte, error) {
 func (t *spiTunnel) Decapsulate(p []byte) ([]byte, error) { return p[4:], nil }
 
 func spiWrap(inner []byte) []byte { return append([]byte{0, 0, 0, 1}, inner...) }
+
+func spiWrapKey(key uint32, inner []byte) []byte {
+	return append([]byte{byte(key >> 24), byte(key >> 16), byte(key >> 8), byte(key)}, inner...)
+}
 
 // groPump builds a vnet pump around a fake GSO TUN and the SPI tunnel.
 func groPump(t *testing.T) (*Pump, *fakeGSOTUN) {
@@ -203,6 +215,35 @@ func TestGROKeepsFlowsApart(t *testing.T) {
 		if len(w.pkt) != 40+2000 {
 			t.Errorf("flow %d frame length %d, want %d", i, len(w.pkt), 40+2000)
 		}
+	}
+}
+
+// The same inner flow arriving through two tunnels must remain separate. The
+// tunnel boundary is part of the ordering domain, even when both peers happen
+// to carry identical inner addresses, ports, sequence numbers, and headers.
+func TestGROKeepsTunnelsApart(t *testing.T) {
+	tun := newFakeGSOTUN()
+	pump := NewPump(tun, func([]byte, *net.UDPAddr) {}, SPIDemux, nil)
+	pump.AddTunnel(&spiTunnel{key: 1, peer: &net.UDPAddr{IP: net.IPv4(203, 0, 113, 1), Port: 4500}})
+	pump.AddTunnel(&spiTunnel{key: 2, peer: &net.UDPAddr{IP: net.IPv4(203, 0, 113, 2), Port: 4500}})
+
+	segs := validSegments(t, 10, 1000, tcpFlagACK, 2000, 1000)
+	pump.HandleInboundBatch([][]byte{
+		spiWrapKey(1, segs[0]),
+		spiWrapKey(2, segs[1]),
+	}, nil)
+
+	got := tun.vnetWrites()
+	if len(got) != 2 {
+		t.Fatalf("got %d plain writes, want 2 separate tunnel deliveries", len(got))
+	}
+	tun.mu.Lock()
+	defer tun.mu.Unlock()
+	if len(tun.gsoWr) != 0 {
+		t.Fatalf("got %d GSO writes, want no cross-tunnel coalescing", len(tun.gsoWr))
+	}
+	if !bytes.Equal(got[0], segs[0]) || !bytes.Equal(got[1], segs[1]) {
+		t.Error("packets from distinct tunnels were modified or reordered")
 	}
 }
 

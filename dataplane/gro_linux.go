@@ -42,6 +42,7 @@ type groGroup struct {
 	buf     []byte // headers + payloads accumulated; cap groMaxLen
 	length  int
 	segs    int
+	tunnel  Tunnel // inbound tunnel that owns every segment in the group
 	gsoSize int    // first segment's payload size; later ones must not exceed it
 	nextSeq uint32 // sequence number the next segment must carry
 	nextID  uint16 // IP ID the next segment must carry
@@ -119,7 +120,7 @@ func (p *Pump) handleInboundBatchGRO(pkts [][]byte, froms []*net.UDPAddr) bool {
 		// path decides whether several packets can share one TUN write. Counting
 		// writes would report a GRO-enabled server as moving a fraction of the
 		// traffic it moved.
-		if !t.add(p, inner) {
+		if !t.add(p, b.t, inner) {
 			// Not coalescible (or its checksum did not verify): deliver as-is,
 			// in arrival order.
 			p.writeInbound(inner)
@@ -152,7 +153,7 @@ func (p *Pump) groMulti(t *groTable, mt MultiTunnel, c *TunnelCounters, pkt []by
 		// Per inner packet, as handleInboundMulti counts: counting datagrams
 		// would report an IP-TFS tunnel moving a fraction of what it moved.
 		c.countRxAt(len(inner), now)
-		if !t.add(p, inner) {
+		if !t.add(p, mt, inner) {
 			p.writeInbound(inner)
 		}
 	}
@@ -194,13 +195,13 @@ func tcpChecksumOK(pkt []byte) bool {
 // case too, any open group of the same flow is flushed first, so the
 // pass-through packet cannot overtake segments already held (a pure ACK, an
 // RST, or a corrupted segment must reach the stack after the data before it).
-func (t *groTable) add(p *Pump, pkt []byte) bool {
+func (t *groTable) add(p *Pump, tunnel Tunnel, pkt []byte) bool {
 	if !coalescible(pkt) || !tcpChecksumOK(pkt) {
-		t.flushSameFlow(p, pkt)
+		t.flushSameFlow(p, tunnel, pkt)
 		return false
 	}
 	for _, g := range t.groups[:t.n] {
-		if !g.sameFlow(pkt) {
+		if !g.sameFlow(tunnel, pkt) {
 			continue
 		}
 		if g.canAppend(pkt) {
@@ -211,17 +212,19 @@ func (t *groTable) add(p *Pump, pkt []byte) bool {
 		// window, growing payload, size cap): flush what is held, then let the
 		// packet start over as a fresh group, preserving flow order.
 		g.flush(p)
-		g.start(pkt)
+		g.start(tunnel, pkt)
 		return true
 	}
-	t.grab().start(pkt)
+	t.grab().start(tunnel, pkt)
 	return true
 }
 
-// sameFlow reports whether pkt belongs to the group's 4-tuple.
-func (g *groGroup) sameFlow(pkt []byte) bool {
+// sameFlow reports whether pkt belongs to the group's tunnel and inner
+// 4-tuple. Packets from separate tunnels must not be coalesced even when their
+// peers happen to use the same inner addresses and ports.
+func (g *groGroup) sameFlow(tunnel Tunnel, pkt []byte) bool {
 	// src+dst addresses (12:20) and src+dst ports (20:24) in one compare.
-	return string(g.buf[12:24]) == string(pkt[12:24])
+	return g.tunnel == tunnel && string(g.buf[12:24]) == string(pkt[12:24])
 }
 
 // flushSameFlow flushes the open group, if any, matching a pass-through
@@ -229,12 +232,12 @@ func (g *groGroup) sameFlow(pkt []byte) bool {
 // IPv4/TCP, like every group). Anything else (non-TCP, IP options) has no
 // intra-flow ordering contract with the TCP groups, the same position kernel
 // GRO takes.
-func (t *groTable) flushSameFlow(p *Pump, pkt []byte) {
+func (t *groTable) flushSameFlow(p *Pump, tunnel Tunnel, pkt []byte) {
 	if len(pkt) < 24 || pkt[0] != 0x45 || pkt[9] != protoTCP {
 		return
 	}
 	for _, g := range t.groups[:t.n] {
-		if g.segs > 0 && g.sameFlow(pkt) {
+		if g.segs > 0 && g.sameFlow(tunnel, pkt) {
 			g.flush(p)
 			return
 		}
@@ -267,11 +270,12 @@ func (g *groGroup) canAppend(pkt []byte) bool {
 		string(pkt[38:40]) == string(g.buf[38:40]) // urgent pointer
 }
 
-// start begins a group with pkt as its first segment.
-func (g *groGroup) start(pkt []byte) {
+// start begins a group for tunnel with pkt as its first segment.
+func (g *groGroup) start(tunnel Tunnel, pkt []byte) {
 	g.buf = append(g.buf[:0], pkt...)
 	g.length = len(pkt)
 	g.segs = 1
+	g.tunnel = tunnel
 	g.gsoSize = len(pkt) - 40
 	g.nextSeq = binary.BigEndian.Uint32(pkt[24:28]) + uint32(g.gsoSize)
 	g.nextID = binary.BigEndian.Uint16(pkt[4:6]) + 1
@@ -302,9 +306,10 @@ func (g *groGroup) append(pkt []byte) {
 // and a virtio-net header declaring TCPv4 GSO at the group's segment size.
 func (g *groGroup) flush(p *Pump) {
 	if g.segs == 0 {
+		g.tunnel = nil
 		return
 	}
-	defer func() { g.segs, g.length = 0, 0 }()
+	defer func() { g.segs, g.length, g.tunnel = 0, 0, nil }()
 	if g.segs == 1 {
 		p.writeInbound(g.buf[:g.length])
 		return
