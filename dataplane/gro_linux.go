@@ -13,8 +13,8 @@ package dataplane
 // the kernel's own GRO produces, so the stack delivers it locally or
 // re-segments it on forward without ever walking a bogus checksum.
 //
-// The merge rules follow kernel GRO, conservatively: IPv4 without options,
-// TCP with identical headers apart from seq / IP id / checksums (PSH or FIN
+// The merge rules follow kernel GRO, conservatively: IPv4 and TCP without
+// options, identical headers apart from seq / IP id / checksums (PSH or FIN
 // may arrive on a segment — it is folded in and closes the group), sequence
 // numbers exactly contiguous, IP IDs sequential under DF, payload sizes never
 // growing (a short segment closes its group, matching gso_size semantics),
@@ -32,9 +32,8 @@ import (
 const (
 	// groMaxLen caps a coalesced frame at what an IPv4 total-length field can
 	// carry.
-	groMaxLen   = 65535
-	tcpFlagACK  = 0x10
-	tcpFlagMask = 0x3f // FIN|SYN|RST|PSH|ACK|URG
+	groMaxLen  = 65535
+	tcpFlagACK = 0x10
 )
 
 // groGroup is one open coalescing group: the first segment's headers plus the
@@ -123,12 +122,7 @@ func (p *Pump) handleInboundBatchGRO(pkts [][]byte, froms []*net.UDPAddr) bool {
 		if !t.add(p, inner) {
 			// Not coalescible (or its checksum did not verify): deliver as-is,
 			// in arrival order.
-			if _, err := p.writeTUN(inner); err != nil {
-				p.drops[DropTUNWrite].Add(1)
-				if p.log != nil {
-					p.log.Warnf("dataplane: TUN write failed: %v", err)
-				}
-			}
+			p.writeInbound(inner)
 		}
 	}
 	for _, g := range t.groups[:t.n] {
@@ -158,24 +152,17 @@ func (p *Pump) groMulti(t *groTable, mt MultiTunnel, c *TunnelCounters, pkt []by
 		// Per inner packet, as handleInboundMulti counts: counting datagrams
 		// would report an IP-TFS tunnel moving a fraction of what it moved.
 		c.countRxAt(len(inner), now)
-		if t.add(p, inner) {
-			continue
-		}
-		if _, err := p.writeTUN(inner); err != nil {
-			p.drops[DropTUNWrite].Add(1)
-			if p.log != nil {
-				p.log.Warnf("dataplane: TUN write failed: %v", err)
-			}
-			return
+		if !t.add(p, inner) {
+			p.writeInbound(inner)
 		}
 	}
 }
 
-// coalescible reports whether pkt is the kind of packet GRO handles at all:
-// well-formed IPv4 without options, TCP without SYN/RST/URG, DF set, no
-// fragmentation, and a non-empty payload.
+// coalescible checks for unfragmented IPv4/TCP data with fixed-size headers.
+// Reject options before checksum verification and copying into a group.
+// Re-segmentation cannot reproduce per-packet options such as timestamps.
 func coalescible(pkt []byte) bool {
-	if len(pkt) < 40 || pkt[0] != 0x45 || pkt[9] != protoTCP {
+	if len(pkt) <= 40 || pkt[0] != 0x45 || pkt[9] != protoTCP {
 		return false
 	}
 	if int(binary.BigEndian.Uint16(pkt[2:4])) != len(pkt) {
@@ -185,15 +172,9 @@ func coalescible(pkt []byte) bool {
 	if binary.BigEndian.Uint16(pkt[6:8]) != 0x4000 {
 		return false
 	}
-	thl := int(pkt[32]>>4) * 4
-	if thl < 20 || len(pkt) < 20+thl {
-		return false
-	}
-	flags := pkt[33] & tcpFlagMask
-	if flags&^(tcpFlagACK|tcpFlagPSH|tcpFlagFIN) != 0 || flags&tcpFlagACK == 0 {
-		return false // SYN/RST/URG, or not an established-flow segment
-	}
-	return len(pkt) > 20+thl // payload required; pure ACKs pass through
+	// Data offset 5, no extended flags. Only PSH and FIN can be folded
+	// into the last segment without losing flags such as ECE or CWR.
+	return pkt[32] == 0x50 && pkt[33]&^(tcpFlagPSH|tcpFlagFIN) == tcpFlagACK
 }
 
 // tcpChecksumOK verifies pkt's TCP checksum the way a receiver would. GRO may
@@ -268,11 +249,6 @@ func (g *groGroup) canAppend(pkt []byte) bool {
 		return false
 	}
 	payload := len(pkt) - 40
-	if pkt[32]>>4 != 5 || g.buf[32]>>4 != 5 {
-		// TCP options would have to be byte-identical to replicate on
-		// re-segmentation; timestamps never are. Data-offset-5 only.
-		return false
-	}
 	if payload > g.gsoSize || g.length+payload > groMaxLen {
 		return false
 	}
@@ -282,22 +258,16 @@ func (g *groGroup) canAppend(pkt []byte) bool {
 	if binary.BigEndian.Uint16(pkt[4:6]) != g.nextID {
 		return false
 	}
-	// Header fields that must match the group's exactly: TOS/TTL, ack number,
-	// window, urgent pointer, and flags apart from PSH/FIN (which fold in).
+	// coalescible already checked the flags and header sizes.
 	if pkt[1] != g.buf[1] || pkt[8] != g.buf[8] {
 		return false
 	}
-	if string(pkt[28:32]) != string(g.buf[28:32]) || // ack
-		string(pkt[34:36]) != string(g.buf[34:36]) || // window
-		string(pkt[38:40]) != string(g.buf[38:40]) { // urgent pointer
-		return false
-	}
-	return pkt[33]&tcpFlagMask&^(tcpFlagPSH|tcpFlagFIN) == g.buf[33]&tcpFlagMask&^(tcpFlagPSH|tcpFlagFIN)
+	return string(pkt[28:32]) == string(g.buf[28:32]) && // ack
+		string(pkt[34:36]) == string(g.buf[34:36]) && // window
+		string(pkt[38:40]) == string(g.buf[38:40]) // urgent pointer
 }
 
-// start begins a group with pkt as its first segment. A data-offset other
-// than 5 never gets here appended-to (canAppend refuses), so a group that
-// starts with TCP options simply flushes as the single packet it is.
+// start begins a group with pkt as its first segment.
 func (g *groGroup) start(pkt []byte) {
 	g.buf = append(g.buf[:0], pkt...)
 	g.length = len(pkt)
@@ -305,7 +275,7 @@ func (g *groGroup) start(pkt []byte) {
 	g.gsoSize = len(pkt) - 40
 	g.nextSeq = binary.BigEndian.Uint32(pkt[24:28]) + uint32(g.gsoSize)
 	g.nextID = binary.BigEndian.Uint16(pkt[4:6]) + 1
-	g.closed = pkt[33]&(tcpFlagPSH|tcpFlagFIN) != 0 || pkt[32]>>4 != 5
+	g.closed = pkt[33]&(tcpFlagPSH|tcpFlagFIN) != 0
 }
 
 // append adds pkt's payload to the group. A short segment, PSH, or FIN closes
@@ -336,12 +306,7 @@ func (g *groGroup) flush(p *Pump) {
 	}
 	defer func() { g.segs, g.length = 0, 0 }()
 	if g.segs == 1 {
-		if _, err := p.writeTUN(g.buf[:g.length]); err != nil {
-			p.drops[DropTUNWrite].Add(1)
-			if p.log != nil {
-				p.log.Warnf("dataplane: TUN write failed: %v", err)
-			}
-		}
+		p.writeInbound(g.buf[:g.length])
 		return
 	}
 	frame := g.buf[:g.length]

@@ -127,6 +127,57 @@ func TestGROCoalescesBatch(t *testing.T) {
 	}
 }
 
+// withTCPFields inserts aligned options or additional flags into a valid
+// TCP segment and recomputes checksums so GRO sees a valid candidate.
+func withTCPFields(seg, options []byte, extraBits, flags byte) []byte {
+	pkt := make([]byte, len(seg)+len(options))
+	copy(pkt, seg[:40])
+	copy(pkt[40:], options)
+	copy(pkt[40+len(options):], seg[40:])
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+	putIPv4Checksum(pkt[:20])
+	pkt[32] = byte(5+len(options)/4)<<4 | extraBits
+	pkt[33] |= flags
+	pkt[36], pkt[37] = 0, 0
+	sum := checksumAccumulate(0, pkt[12:20]) + protoTCP + uint32(len(pkt)-20)
+	binary.BigEndian.PutUint16(pkt[36:38], checksumFold(checksumAccumulate(sum, pkt[20:])))
+	return pkt
+}
+
+// Two NOPs followed by the timestamp option.
+var tcpTimestamp = []byte{1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2}
+
+func TestGROPassesThroughExtendedTCPHeaders(t *testing.T) {
+	segs := validSegments(t, 5, 40_000, tcpFlagACK, 3000, 1000)
+	for _, tc := range []struct {
+		name   string
+		middle []byte
+	}{
+		{"timestamp", withTCPFields(segs[1], tcpTimestamp, 0, 0)},
+		{"ECE", withTCPFields(segs[1], nil, 0, 0x40)},
+		{"CWR", withTCPFields(segs[1], nil, 0, 0x80)},
+		{"extended flag", withTCPFields(segs[1], nil, 1, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checksumsValid(t, tc.middle)
+			if coalescible(tc.middle) {
+				t.Error("unsupported TCP header entered the GRO checksum path")
+			}
+			pump, tun := groPump(t)
+			pump.HandleInboundBatch([][]byte{spiWrap(segs[0]), spiWrap(tc.middle), spiWrap(segs[2])}, nil)
+			got := tun.vnetWrites()
+			if len(got) != 3 {
+				t.Fatalf("got %d plain writes, want 3", len(got))
+			}
+			for i, want := range [][]byte{segs[0], tc.middle, segs[2]} {
+				if !bytes.Equal(got[i], want) {
+					t.Errorf("packet %d was modified or reordered", i)
+				}
+			}
+		})
+	}
+}
+
 // Interleaved flows must coalesce independently, never across.
 func TestGROKeepsFlowsApart(t *testing.T) {
 	a := validSegments(t, 10, 1000, 0x10, 2000, 1000)
@@ -309,6 +360,18 @@ func TestGROAllocs(t *testing.T) {
 
 func BenchmarkGROInboundBatch(b *testing.B) {
 	segs := validSegments(b, 1, 1, tcpFlagACK, 32*1400, 1400)
+	benchmarkGROBatch(b, segs)
+}
+
+func BenchmarkGROTimestampBatch(b *testing.B) {
+	segs := validSegments(b, 1, 1, tcpFlagACK, 32*1400, 1400)
+	for i, seg := range segs {
+		segs[i] = withTCPFields(seg, tcpTimestamp, 0, 0)
+	}
+	benchmarkGROBatch(b, segs)
+}
+
+func benchmarkGROBatch(b *testing.B, segs [][]byte) {
 	pump := NewPump(discardGSOTUN{}, nil, SPIDemux, nil)
 	pump.AddTunnel(&spiTunnel{})
 	batch := make([][]byte, len(segs))

@@ -293,6 +293,17 @@ func (p *Pump) writeTUN(pkt []byte) (int, error) {
 	return p.tun.Write(pkt)
 }
 
+// writeInbound accounts for one inner packet. A failed write drops only
+// that packet, so callers can keep delivering the rest of a datagram.
+func (p *Pump) writeInbound(pkt []byte) {
+	if _, err := p.writeTUN(pkt); err != nil {
+		p.drops[DropTUNWrite].Add(1)
+		if p.log != nil {
+			p.log.Warnf("dataplane: TUN write failed: %v", err)
+		}
+	}
+}
+
 // AddTunnel registers an established tunnel's data path: its inbound key for
 // demux, and its routes for outbound.
 func (p *Pump) AddTunnel(t Tunnel) {
@@ -412,12 +423,7 @@ func (p *Pump) HandleInbound(pkt []byte, from *net.UDPAddr) {
 	if !ok {
 		return
 	}
-	if _, err := p.writeTUN(inner); err != nil {
-		p.drops[DropTUNWrite].Add(1)
-		if p.log != nil {
-			p.log.Warnf("dataplane: TUN write failed: %v", err)
-		}
-	}
+	p.writeInbound(inner)
 }
 
 // inboundBinding demuxes one inbound datagram and resolves its registered
@@ -473,13 +479,7 @@ func (p *Pump) handleInboundMulti(t MultiTunnel, c *TunnelCounters, pkt []byte) 
 		// carries several, and counting the datagram would make an IP-TFS
 		// tunnel report a fraction of the packets it actually delivered.
 		c.countRxAt(len(inner), now)
-		if _, err := p.writeTUN(inner); err != nil {
-			p.drops[DropTUNWrite].Add(1)
-			if p.log != nil {
-				p.log.Warnf("dataplane: TUN write failed: %v", err)
-			}
-			return
-		}
+		p.writeInbound(inner)
 	}
 }
 

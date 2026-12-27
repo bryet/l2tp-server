@@ -128,6 +128,41 @@ func TestTheGROBatchPathHonoursMultiTunnel(t *testing.T) {
 	}
 }
 
+// A rejected inner packet must not hide the rest of the authenticated
+// datagram, including packets that bypass GRO.
+func TestMultiTunnelContinuesAfterWriteError(t *testing.T) {
+	seg := validSegments(t, 5, 40_000, tcpFlagACK, 1000, 1000)[0]
+	first := withTCPFields(seg, tcpTimestamp, 0, 0)
+	second := buildUDP4(t, 2222, 60)
+	pkt := aggregate(first, second)
+	for _, path := range []string{"single", "GRO"} {
+		t.Run(path, func(t *testing.T) {
+			pump, tun := groMultiPump(t)
+			pump.vnetWrite = func(inner []byte) (int, error) {
+				if bytes.Equal(inner, first) {
+					return 0, net.ErrClosed
+				}
+				return tun.writeVnet(inner)
+			}
+			if path == "single" {
+				pump.HandleInbound(pkt, nil)
+			} else {
+				pump.HandleInboundBatch([][]byte{pkt}, nil)
+			}
+			if got := tun.vnetWrites(); len(got) != 1 || !bytes.Equal(got[0], second) {
+				t.Errorf("expected only the second packet to reach the TUN, got %d writes", len(got))
+			}
+			stats := pump.Stats()
+			if stats.Total.RxPackets != 2 || stats.Total.RxBytes != uint64(len(first)+len(second)) {
+				t.Errorf("incomplete receive totals: %+v", stats.Total)
+			}
+			if got := stats.Drops[DropTUNWrite.String()]; got != 1 {
+				t.Errorf("tun_write drops = %d, want 1", got)
+			}
+		})
+	}
+}
+
 // TestTheGROBatchPathCountsEveryInnerPacket. An aggregating tunnel carries
 // several packets per datagram, so counting datagrams would report an IP-TFS
 // tunnel moving a fraction of what it moved — the same reasoning
