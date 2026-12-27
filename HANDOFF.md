@@ -1,5 +1,7 @@
 # l2tp-server 会话交接
 
+**触发原因**　用户手动交接。2026-12-27 收到指令后停止开发，首次用量检查为 74 次调用、162,734 tokens。交接前本地 `main` 工作区干净，未推送。
+
 2026-12-27，爱快 3.7.14 单一承载补测已完成。服务端两次记录 A 原隧道 available=0，原 PPP 会话和原 TCP 均恢复。首次为临时服务器删除唯一 SA，随后由新 peer 接管。第二次为爱快发出 Delete，同一 peer 先更新并恢复，后续另一 peer 才验证成功。虚拟机已正常关机。
 
 ## 当前总目标与验收标准
@@ -7,6 +9,8 @@
 在爱快 3.7.14 隔离固件测试中验证三账号拨号、单线重拨、批量启用、逐线原 TCP 回显和双端可关联的 SA 删除顺序，并区分删除后另有承载与失去全部承载两种情况。
 
 ## 已完成改动清单
+
+- 本地提交 `0b54a78` 完成四次删除的双端关联复核，`23be499` 完成两次失去承载后的恢复补测。此次手动交接仅更新 `HANDOFF.md`。三个证据 ZIP 均保留在本地 `bin/`，未加入 Git。
 
 - 新增 doc/ikuai-3.7.14-sole-carrier.md，更新 doc/testing.md、doc/ikuai-3.7.14-qemu-retest.md 和本文件。脱敏证据和复核脚本在本地 bin/ikuai-3.7.14-sole-carrier.zip。未改生产源码。隔离目录为 /var/tmp/ikuai-reboot.YwF2MJ0Z/sole.KMrkGZ41。src/internal/l2tp/sole_lab.go 的 withdrawForLab 仅在首次安装后接受一次本地标记，检查只有一个 SA 和隧道后调用原有 DeleteESP。
 - 以下为 12 月 26 日拨号和 12 月 27 日对旧包的复核。T、P、S 和线路代号按轮次区分。
@@ -16,6 +20,8 @@
 - 隔离测试文件都在 `/var/tmp/ikuai-reboot.YwF2MJ0Z`。已复用同一虚拟盘，未再次下载镜像。诊断服务器基于 `6277db4` 的临时源码副本，只加入观测日志。
 
 ## 已运行验证与真实结果
+
+手动交接时复查 `python3 -m zipfile -t bin/ikuai-3.7.14-sole-carrier.zip`，输出 `Done testing`。未重启虚拟机或重复拨号。
 
 ### 12 月 27 日单一承载补测
 
