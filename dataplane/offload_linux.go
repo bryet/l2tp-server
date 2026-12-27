@@ -66,11 +66,30 @@ func parseVirtioNetHdr(b []byte) virtioNetHdr {
 	}
 }
 
+// sumWordPairs adds four big-endian 16-bit words in parallel. Each half of
+// the result holds the sum of two adjacent words, including their carry.
+func sumWordPairs(b []byte) uint64 {
+	const mask = 0x0000ffff0000ffff
+	v := binary.BigEndian.Uint64(b)
+	return (v & mask) + ((v >> 16) & mask)
+}
+
 // onesComplementSum accumulates b into acc as big-endian 16-bit words
-// (RFC 1071); a trailing odd byte is padded with zero.
+// (RFC 1071), padding a trailing odd byte with zero.
 func onesComplementSum(acc uint32, b []byte) uint32 {
+	// Each 32-bit half holds at most four words per iteration, so no
+	// carry can cross between halves, regardless of the packet length.
+	for ; len(b) >= 16; b = b[16:] {
+		pairs := sumWordPairs(b) + sumWordPairs(b[8:])
+		acc += uint32(pairs) + uint32(pairs>>32)
+	}
+	if len(b) >= 8 {
+		pairs := sumWordPairs(b)
+		acc += uint32(pairs) + uint32(pairs>>32)
+		b = b[8:]
+	}
 	for ; len(b) >= 2; b = b[2:] {
-		acc += uint32(b[0])<<8 | uint32(b[1])
+		acc += uint32(binary.BigEndian.Uint16(b))
 	}
 	if len(b) == 1 {
 		acc += uint32(b[0]) << 8

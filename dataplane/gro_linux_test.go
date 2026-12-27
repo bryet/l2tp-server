@@ -38,7 +38,7 @@ func groPump(t *testing.T) (*Pump, *fakeGSOTUN) {
 
 // validSegments cuts a super-frame with segmentTSO4, whose output carries
 // genuinely valid checksums — exactly what verified GRO input looks like.
-func validSegments(t *testing.T, id uint16, seq uint32, flags byte, payload, gsoSize int) [][]byte {
+func validSegments(t testing.TB, id uint16, seq uint32, flags byte, payload, gsoSize int) [][]byte {
 	t.Helper()
 	super := buildTCP4(t, id, seq, flags, patterned(payload))
 	var segs [][]byte
@@ -266,5 +266,21 @@ func TestGROAllocs(t *testing.T) {
 		pump.HandleInboundBatch(batch, nil)
 	}); avg != 0 {
 		t.Errorf("HandleInboundBatch allocates %.1f per batch in steady state, want 0", avg)
+	}
+}
+
+func BenchmarkGROInboundBatch(b *testing.B) {
+	segs := validSegments(b, 1, 1, tcpFlagACK, 32*1400, 1400)
+	pump := NewPump(discardGSOTUN{}, nil, SPIDemux, nil)
+	pump.AddTunnel(&spiTunnel{})
+	batch := make([][]byte, len(segs))
+	for i, seg := range segs {
+		batch[i] = spiWrap(seg)
+	}
+	pump.HandleInboundBatch(batch, nil)
+	b.SetBytes(int64(len(segs) * len(segs[0])))
+	b.ReportAllocs()
+	for b.Loop() {
+		pump.HandleInboundBatch(batch, nil)
 	}
 }

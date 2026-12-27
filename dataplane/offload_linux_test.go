@@ -5,13 +5,48 @@ package dataplane
 import (
 	"bytes"
 	"encoding/binary"
+	"strconv"
 	"testing"
 )
+
+// Compare the raw sum against the independent, word-at-a-time ICMP path.
+// TSO and GRO share the offload implementation, so a round trip alone could
+// miss a bug present on both sides.
+func TestOnesComplementSum(t *testing.T) {
+	data := patterned(65536)
+	for _, seed := range []uint32{0, 0x12345, 0xfffffff0} {
+		for _, buf := range [][]byte{data, data[1:]} {
+			for n := 0; n <= 65; n++ {
+				if got, want := onesComplementSum(seed, buf[:n]), checksumAccumulate(seed, buf[:n]); got != want {
+					t.Fatalf("seed %#x, offset %d, length %d: got %#x, want %#x", seed, len(data)-len(buf), n, got, want)
+				}
+			}
+		}
+	}
+	for _, buf := range [][]byte{data[1:], bytes.Repeat([]byte{0xff}, 65535)} {
+		if got, want := onesComplementSum(0x12345, buf), checksumAccumulate(0x12345, buf); got != want {
+			t.Fatalf("maximum packet: got %#x, want %#x", got, want)
+		}
+	}
+}
+
+func BenchmarkOnesComplementSum(b *testing.B) {
+	for _, size := range []int{8, 20, 64, 1400, 65535} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			pkt := patterned(size)
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				onesComplementSum(0, pkt)
+			}
+		})
+	}
+}
 
 // buildTCP4 assembles an IPv4/TCP packet with the given payload. The checksum
 // fields are left zero — the super-frames the kernel hands a TUN_F_CSUM device
 // carry partial checksums, which segmentTSO4 must not trust anyway.
-func buildTCP4(t *testing.T, id uint16, seq uint32, flags byte, payload []byte) []byte {
+func buildTCP4(t testing.TB, id uint16, seq uint32, flags byte, payload []byte) []byte {
 	t.Helper()
 	pkt := make([]byte, 20+20+len(payload))
 	pkt[0] = 0x45 // v4, ihl 20
@@ -118,6 +153,22 @@ func TestSegmentTSO4Allocs(t *testing.T) {
 		}
 	}); avg != 0 {
 		t.Errorf("segmentTSO4 allocates %.1f per super-frame in steady state, want 0", avg)
+	}
+}
+
+func BenchmarkSegmentTSO4(b *testing.B) {
+	super := buildTCP4(b, 1, 1, tcpFlagACK, patterned(32*1400))
+	hdr := virtioNetHdr{gsoType: vnetGSOTCPv4, gsoSize: 1400, hdrLen: 40}
+	var segs [][]byte
+	if _, err := segmentTSO4(super, hdr, &segs); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(super)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := segmentTSO4(super, hdr, &segs); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
