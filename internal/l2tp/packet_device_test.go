@@ -2,11 +2,13 @@ package l2tp
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"example.com/l2tp-server/internal/ppp"
 	"example.com/l2tp-server/internal/vlog"
@@ -15,6 +17,51 @@ import (
 type testSessionDevice struct{ bytes.Buffer }
 
 func (*testSessionDevice) Close() error { return nil }
+
+func TestPacketAdmissionDuringDeviceSetup(t *testing.T) {
+	s, peer, policy := concurrentServerFixture(t)
+	control := newConcurrentControl(t, s, peer, policy, 1701, 10)
+	startConcurrentCall(control, 1)
+	call := control.calls[1]
+	address, err := call.assignIP("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	device := newConcurrentDevice()
+	s.cfg.PacketDeviceFactory = func(string, net.IP, uint16) (io.ReadWriteCloser, error) {
+		close(entered)
+		select {
+		case <-release:
+			return device, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	serverCallPPP{call}.NetworkUp(1400)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("device setup did not start")
+	}
+	// An authenticated call with an assigned address still gates early data.
+	early := makeIPv4(address, s.gateway)
+	call.dataFrame(ppp.EncapsulateIP(early))
+	call.mu.Lock()
+	admitted := call.ready || call.dataSeen
+	call.mu.Unlock()
+	if admitted {
+		t.Fatal("admitted a packet before device setup finished")
+	}
+	close(release)
+	waitForServerCallReady(t, ctx, call)
+	first := makeIPv4(address, s.gateway)
+	first[1] = 1 // Distinguish the new packet from a delayed copy of the early one.
+	call.dataFrame(ppp.EncapsulateIP(first))
+	assertPacket(t, "first packet after device setup", device.out, first)
+}
 
 func TestSessionPacketAdmission(t *testing.T) {
 	address := net.IPv4(10, 20, 0, 2)

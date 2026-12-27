@@ -80,6 +80,7 @@ func TestConcurrentUsersSameRouterDisconnectRedialAndRekey(t *testing.T) {
 		if record.user != user || !record.ip.Equal(config.AssignedIP) {
 			t.Fatal("user identity crossed calls")
 		}
+		waitForServerCallReady(t, ctx, call)
 		return &connection{client, tun, config, call, record.device}
 	}
 	alice, bob, carol := dial("alice"), dial("bob"), dial("carol")

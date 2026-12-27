@@ -2,7 +2,6 @@ package l2tp
 
 import (
 	"context"
-	"encoding/binary"
 	"io"
 	"net"
 	"testing"
@@ -60,6 +59,30 @@ func TestClientServerLoopbackShaped(t *testing.T) {
 	runClientServerLoopback(t, dataplane.DefaultShapeBytes)
 }
 
+// The client can finish IPCP while the server is still creating its device.
+// Wait within the setup deadline before injecting the one-shot test packet.
+func waitForServerCallReady(t *testing.T, ctx context.Context, call *serverCall) {
+	t.Helper()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		call.mu.Lock()
+		ready, closing := call.ready, call.closed || call.draining
+		call.mu.Unlock()
+		if closing {
+			t.Fatal("server call closed during setup")
+		}
+		if ready {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("server call did not become ready: %v", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
 func runClientServerLoopback(t *testing.T, shape int) {
 	pool, gateway, err := dataplane.NewAddrPool("10.20.0.0/24")
 	if err != nil {
@@ -79,6 +102,7 @@ func runClientServerLoopback(t *testing.T, shape int) {
 		t.Fatal(err)
 	}
 	serverTUN := newFakeTUN()
+	defer close(serverTUN.in)
 	server := NewServer(ikeConn, nattConn, serverTUN, ServerConfig{
 		PSK:     []byte("secret"),
 		Users:   map[string]string{"alice": "password"},
@@ -95,6 +119,7 @@ func runClientServerLoopback(t *testing.T, shape int) {
 		t.Fatal(err)
 	}
 	clientTUN := newFakeTUN()
+	defer close(clientTUN.in)
 	client := NewClient(cliConn, clientTUN, ClientConfig{
 		ServerIP: loopback,
 		LocalIP:  loopback,
@@ -116,6 +141,11 @@ func runClientServerLoopback(t *testing.T, shape int) {
 		t.Fatalf("bad NetConfig: %+v (gateway want %s)", nc, gateway)
 	}
 	t.Logf("client assigned %s, gateway %s", nc.AssignedIP, nc.Gateway)
+	call := server.peerByIP(nc.AssignedIP)
+	if call == nil {
+		t.Fatal("assigned IP has no server call")
+	}
+	waitForServerCallReady(t, ctx, call)
 
 	// Client -> server: an IP packet injected at the client TUN must emerge at the
 	// server TUN, having traversed PPP -> L2TP -> ESP and back.
@@ -128,11 +158,10 @@ func runClientServerLoopback(t *testing.T, shape int) {
 	down := makeIPv4(gateway, nc.AssignedIP)
 	serverTUN.in <- down
 	assertPacket(t, "server->client", clientTUN.out, down)
-	server.mu.Lock()
+	server.mu.RLock()
 	peer := server.byCookie[client.ike.Cookie()]
-	call := server.byIP[binary.BigEndian.Uint32(nc.AssignedIP.To4())]
-	server.mu.Unlock()
-	if peer == nil || call == nil {
+	server.mu.RUnlock()
+	if peer == nil || server.peerByIP(nc.AssignedIP) != call {
 		t.Fatal("missing crypto peer or independent PPP call")
 	}
 	call.mu.Lock()
