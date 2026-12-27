@@ -306,3 +306,42 @@ func TestPacketConnUnsolicitedSendWorks(t *testing.T) {
 		t.Errorf("got %q, want hello", buf[:n])
 	}
 }
+
+// BenchmarkPacketConnReadFromUDP measures the single-datagram path used by the
+// IKE listener. It keeps the sender and peer stable so the result reflects the
+// receive-side control-message handling rather than address-cache churn.
+func BenchmarkPacketConnReadFromUDP(b *testing.B) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	pc := NewPacketConn(server)
+	defer pc.Close()
+	if !pc.PreservesSource() {
+		b.Skip("IP_PKTINFO unavailable on this host")
+	}
+
+	client, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+
+	pkt := []byte("ike-datagram")
+	buf := make([]byte, 2048)
+	b.SetBytes(int64(len(pkt)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := client.Write(pkt); err != nil {
+			b.Fatal(err)
+		}
+		n, _, err := pc.ReadFromUDP(buf)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if n != len(pkt) {
+			b.Fatalf("read %d bytes, want %d", n, len(pkt))
+		}
+	}
+}

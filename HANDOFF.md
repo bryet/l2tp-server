@@ -1,28 +1,55 @@
-# l2tp-server 会话进度
+# l2tp-server 会话交接记录
 
-2026-12-27 UTC，已完成用户授权的继续核实。此前三线同批轮的完整交接见 `git show be642b8:HANDOFF.md`。本次为完成后的进度更新，没有触发新一轮自动接续。
+本次交接由用户手动交接指令 `整理交接` 触发。当前会话已停止开发，以下记录可供后续会话核对。
 
 ## 当前总目标与验收标准
 
-在爱快 3.7.14 的隔离环境验证无人为等待时 A 的原控制隧道失去全部可用承载后原 TCP 能否恢复、固件能否在同一隧道内切换多账号，并用同轮证据缩小旧 A87 故障范围，分别写清已证实条件与未观测环节。
+继续优化当前项目，完成一组低风险、可测试的 dataplane 优化，并通过全仓回归、相关重复测试和跨平台编译检查。
 
 ## 已完成改动清单
 
-- 新增 `doc/ikuai-3.7.14-policy.md`，向 `doc/testing.md` 追加索引。更新本进度文件。未改生产源码、测试源码、构建文件和接手前已有改动的 `AGENTS.md`。
-- 本地忽略的证据包 `bin/ikuai-3.7.14-policy.zip` 与 `/mnt/data/ikuai-3.7.14-policy.zip` 相同，SHA-256 为 `a670e73ba86d340cbd472a7d895c387f278c3d38822b50a123b35120ff6e01bd`。下载目录另有同名 `.md` 和 `.html`，旧下载未覆盖。
-- 私有试验目录为 `/var/tmp/ikuai-reboot.YwF2MJ0Z/policy.c5UjBFmm`，恢复轮和同批轮分别在 `policy` 与 `paired`。离线复核目录为 `/tmp/ikuai-policy.SS6w63pP`。该目录的 `collect.sh`、`registrations.py`、`again.sh`、`release-check.sh` 使用指向上述私有目录的环境变量 `LAB`。只交付审核过的下载副本。
+- `dataplane/pktconn_linux.go`
+  - 在 `PacketConn` 中增加 `sync.Pool`，复用 `ReadFromUDP` 使用的 512 字节控制消息缓冲。
+  - 保持 `IP_PKTINFO` 解析、来源地址记录和并发调用语义不变。
+  - 单报文接收路径不再为每个控制消息缓冲分配一块新内存。
+- `dataplane/pktconn_test.go`
+  - 新增 `BenchmarkPacketConnReadFromUDP`，覆盖 IKE 接收使用的单报文路径。
+- `dataplane/pool.go`
+  - `Network()` 和 `Netmask()` 改为返回独立副本，避免调用方修改结果时污染地址池内部配置。
+- `dataplane/pool_test.go`
+  - 增加最低地址优先复用、重复释放幂等、非法池拒绝、元数据副本隔离和并发分配释放测试。
+  - 增加 `BenchmarkAddrPoolAllocateRelease`。
+- 工作区中以下文件在本次任务开始前已经存在修改，本次没有回退或改写其逻辑
+  - `AGENTS.md`
+  - `dataplane/admission.go`
+  - `internal/l2tp/ike_queue.go`
+  - `internal/l2tp/tunnel.go`
 
 ## 已运行验证与真实结果
 
-- `policy` 轮在临时快照中仅让 B、C 单独协商 IPsec。A 复用 B 已建立的承载。停 B 后服务端事件 22 确认删除 P2/S3，事件 23 显示 B 的 T1 有 P1/S2，事件 24 显示 A 的 T2 无承载。A54 在事件 24 后发出，事件 27 在 P1/S2 上通过 T2 的单账号验证。删除至原连接回包 15.842243 毫秒，回包后才请求启用 C。A55 是验证后首个新发成功请求。同一 TCP 连接 515 次正确回显，2,067 帧 ESP 逐一匹配服务端内层 TCP，并在虚拟 LAN、固件 A 接口和服务端内层按方向核对，其中上行 1,034 条、下行 1,033 条。恢复轮只观察到 10 份涉及 L2TP 服务端口的直接 UDP 数据报，全部为上行且早于首条 SA 登记，只记录方向、时间和长度。
-- `paired` 轮只由 B 单独协商 IPsec，同批启用 A、C。三线都在 P1/S1 上注册，使用三个独立的控制隧道。复核八轮共 26 次 PPP 上线，每轮内均有不同的对端隧道号和内层 UDP 源端口。旧受控 A87 轮在仅有 O2 的时间窗内建立了 T3/C3。由握手状态推断部分下行控制消息能送达，不能判定 T2 上 A87 数据的固件内部去向。
-- 两轮正常停线，服务退出。ACPI 退出码 0，`cmp disk-before disk-after` 及实时元数据复核通过，`fuser` 无占用，命名空间保活进程已退出。未重启原盘或改动宿主网络。
-- `bash go-check.sh` 在只启用 lo 的网络命名空间运行 `./internal/l2tp` 七项定向测试，各重复三次。普通与竞态各通过 21 项，未跑全仓。早期离线校验报 `FAIL online A`，原因是收尾禁用后一次查询仍有地址，已分开验证启用和残留地址。发布检查脚本初稿的 Python 列表缺少右括号，已修复。最终 `bash again.sh` 重提取 48 张表和 HTML 一致，下载 ZIP 的 `bash release-check.sh` 通过完整性、53 项摘要、私有值扫描、表间关系和 76 个反例。包内及独立 HTML 的两种 Chromium 离线视口各核对 515 次请求与导航，未做逐像素视觉验收。文档路径、摘要和下载副本比对通过。
+- `go test ./...` 通过。
+- `go test -count=1 ./...` 通过。
+- `go test ./dataplane -run '^TestAddrPool' -count=100` 通过。
+- `go test ./dataplane -run 'TestPacketConn' -count=1` 通过。
+- `go vet ./dataplane` 通过。
+- `GOOS=darwin GOARCH=arm64 go test -c ./dataplane -o /tmp/l2tp-dataplane-darwin.test` 通过。
+- `gofmt` 检查通过。
+- `git diff --check` 通过。
+- 地址池基准在当前环境约为 `163 ns/op`、`12 B/op`、`3 allocs/op`。
+- `PacketConn` 接收基准在当前版本约为 `124 B/op`、`4 allocs/op`。使用相同基准对 `HEAD` 的对照约为 `612 B/op`、`4 allocs/op`，控制缓冲的 512 字节分配已消除。
+- `CGO_ENABLED=1 go test -race ./dataplane -run 'TestPacketConn' -count=1` 未能执行。环境缺少 `gcc`，原样错误摘要为 `cgo: C compiler "gcc" not found: exec: "gcc"`。
+- 子代理已读取 `AGENTS.md`，完成 23 次模型调用，独立审查并修改了地址池文件。其报告和验证结果已由主会话核对。
 
 ## 未完成事项与下一步第一条指令
 
-已完成，无下一步。原 TCP 无人为等待恢复已有复用 IPsec 的实测样本。各线路独立协商时的对应时序、固件同隧道多账号切换、A87 每份响应的内部处理仍缺证据。若后续获得能明确共用控制隧道的客户端模式，或能关联旧 A87 逐包处理的固件诊断记录，可据此复核。不要为此重复原有组合。
+已完成，无下一步。当前任务的改动已经写入并准备提交，用户要求交接后不自动创建接续会话。
+
+若后续要继续优化，第一步应先执行 `git status --short --branch && git log -1 --oneline`，确认本次提交和保留的既有工作区修改。
 
 ## 关键约束与已排雷结论
 
-保持独立网络命名空间、原盘临时快照和正常管理页操作。不得发布原始日志、报文、凭据、配置、地址、SPI、Cookie、原始摘要或固件。共享 SA 与共享控制隧道需分开判断。账号验证要求同一 T、P、S 且 `accounts=1`，`accounts=0` 不作账号证明。各轮的代号独立，A54 与 A87 不可拼接。固件接口丢弃计数未知，管理页零计数不能证明没有流量。未单独配置 IPsec 的试验线路只在本轮封闭环境验证，不能据此推断始终加密。
+- 仅提交本次任务涉及的 `dataplane/pktconn_linux.go`、`dataplane/pktconn_test.go`、`dataplane/pool.go`、`dataplane/pool_test.go` 以及本交接文件。保留 `AGENTS.md`、`dataplane/admission.go`、`internal/l2tp/ike_queue.go` 和 `internal/l2tp/tunnel.go` 的既有未提交修改。
+- 不推送远端，不切换分支，不覆盖用户已有的无关工作区改动。
+- 地址池仍使用 `Release(net.IP)` 接口，无法识别过期释放。旧连接延迟释放与同地址新租约之间的代数校验需要扩大 API 范围，本次没有引入。
+- `PacketConn` 的来源地址缓存和 `IP_PKTINFO` 行为保持不变，只复用控制消息缓冲。
+- 竞态测试未因代码失败，实际阻塞原因是执行环境没有 C 编译器。

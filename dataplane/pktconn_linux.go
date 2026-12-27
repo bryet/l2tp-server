@@ -70,6 +70,11 @@ type PacketConn struct {
 	lru    list.List
 	lastGC time.Time
 	now    func() time.Time
+	// readOOB reuses the control-message scratch needed by ReadFromUDP. The
+	// receive loop is normally single-threaded, but a pool keeps the wrapper
+	// safe for concurrent readers without allocating a 512-byte buffer per
+	// datagram.
+	readOOB sync.Pool
 
 	// Batched I/O state. batch is built eagerly in NewPacketConn so the read
 	// and write sides never race a lazy init; the message scratch is per side —
@@ -98,6 +103,7 @@ func NewPacketConn(conn *net.UDPConn) *PacketConn {
 		now:    time.Now,
 		batch:  xipv4.NewPacketConn(conn),
 	}
+	p.readOOB.New = func() any { return make([]byte, 512) }
 	p.lastGC = p.now()
 
 	// The socket's address family — not its bound address — selects the PKTINFO
@@ -135,8 +141,9 @@ func (p *PacketConn) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
 		return p.conn.ReadFromUDP(b)
 	}
 
-	oob := make([]byte, 512)
+	oob := p.readOOB.Get().([]byte)
 	n, oobn, _, from, err := p.conn.ReadMsgUDP(b, oob)
+	p.readOOB.Put(oob)
 	if err != nil {
 		return n, from, err
 	}
