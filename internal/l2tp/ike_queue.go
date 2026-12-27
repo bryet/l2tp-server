@@ -6,9 +6,9 @@ import "net"
 // retained datagrams (256 total, at most 8 per peer) and active handlers (4).
 // Neither UDP reader waits for DH or for queue capacity.
 type ikeDatagram struct {
-	packet []byte
+	packet  []byte
 	address *net.UDPAddr
-	natt bool
+	natt    bool
 }
 
 func (p *serverPeer) queueIKE(d ikeDatagram) {
@@ -30,7 +30,9 @@ func (p *serverPeer) runIKEQueue() {
 	for {
 		p.mu.Lock()
 		if p.closed {
-			for range p.ikeQueue { <-p.srv.ikeSlots }
+			for range p.ikeQueue {
+				<-p.srv.ikeSlots
+			}
 			p.ikeQueue = nil
 		}
 		if len(p.ikeQueue) == 0 {

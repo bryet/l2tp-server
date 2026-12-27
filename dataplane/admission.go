@@ -49,7 +49,7 @@ const (
 	// A client retransmitting an unanswered handshake is normal and must not
 	// be mistaken for an attack.
 	DefaultPerSourceBurst = 20
-	DefaultMaxSources = 8192
+	DefaultMaxSources     = 8192
 
 	// sourceIdleTimeout is how long a source's rate-limit state is kept after
 	// it goes quiet. Without eviction the limiter would itself become the
@@ -115,8 +115,8 @@ func (r RejectReason) String() string {
 
 // bucket is one source's token bucket.
 type bucket struct {
-	tokens float64
-	last   time.Time
+	tokens  float64
+	last    time.Time
 	element *list.Element
 }
 

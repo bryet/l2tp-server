@@ -43,7 +43,7 @@ const (
 	maxRetransmitInterval = 8 * time.Second
 	maxRetransmits        = 5
 	// Far below the 16-bit sequence half-space; also bounds AVP memory.
-	maxPendingControl     = 256
+	maxPendingControl = 256
 )
 
 // handshake states, progressing in message order for each role.
