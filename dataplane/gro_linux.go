@@ -262,7 +262,9 @@ func (t *groTable) flushSameFlow(p *Pump, pkt []byte) {
 
 // canAppend applies the merge rules against the group's first-segment header.
 func (g *groGroup) canAppend(pkt []byte) bool {
-	if g.closed {
+	// flushSameFlow leaves the slot in the table. Its old sequence and ID
+	// may still match, but an empty group needs a new packet header.
+	if g.segs == 0 || g.closed {
 		return false
 	}
 	payload := len(pkt) - 40

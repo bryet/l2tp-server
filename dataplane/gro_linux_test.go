@@ -202,6 +202,27 @@ func TestGRORejectsBadChecksumInOrder(t *testing.T) {
 	}
 }
 
+// A rejected segment flushes its flow. A valid copy of that segment can
+// still match the old sequence number and IP ID in the same read batch.
+func TestGRORestartsAfterBadChecksum(t *testing.T) {
+	segs := validSegments(t, 5, 40_000, tcpFlagACK, 2000, 1000)
+	bad := bytes.Clone(segs[1])
+	bad[100] ^= 0xff
+	pump, tun := groPump(t)
+	pump.HandleInboundBatch([][]byte{spiWrap(segs[0]), spiWrap(bad), spiWrap(segs[1])}, nil)
+
+	got := tun.vnetWrites()
+	want := [][]byte{segs[0], bad, segs[1]}
+	if len(got) != len(want) {
+		t.Fatalf("got %d plain writes, want %d", len(got), len(want))
+	}
+	for i, pkt := range want {
+		if !bytes.Equal(got[i], pkt) {
+			t.Errorf("write %d differs from original packet: got %d bytes, want %d", i, len(got[i]), len(pkt))
+		}
+	}
+}
+
 // A short segment closes its group (gso_size semantics); later contiguous
 // data starts a new frame rather than growing a closed one.
 func TestGROShortSegmentClosesGroup(t *testing.T) {
