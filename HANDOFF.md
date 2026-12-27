@@ -37,7 +37,7 @@
 - `git diff --check` 通过。
 - 地址池基准在当前环境约为 `163 ns/op`、`12 B/op`、`3 allocs/op`。
 - `PacketConn` 接收基准在当前版本约为 `124 B/op`、`4 allocs/op`。使用相同基准对 `HEAD` 的对照约为 `612 B/op`、`4 allocs/op`，控制缓冲的 512 字节分配已消除。
-- `CGO_ENABLED=1 go test -race ./dataplane -run 'TestPacketConn' -count=1` 未能执行。环境缺少 `gcc`，原样错误摘要为 `cgo: C compiler "gcc" not found: exec: "gcc"`。
+- `CGO_ENABLED=1 go test -race ./dataplane -run 'TestPacketConn' -count=1` 通过，结果为 `ok example.com/l2tp-server/dataplane 1.139s`。运行时仅输出 Go 环境提示 `both GOPATH and GOROOT are the same directory (/root/go)`，不影响测试结果。
 - 子代理已读取 `AGENTS.md`，完成 23 次模型调用，独立审查并修改了地址池文件。其报告和验证结果已由主会话核对。
 
 ## 未完成事项与下一步第一条指令
@@ -52,4 +52,4 @@
 - 不推送远端，不切换分支，不覆盖用户已有的无关工作区改动。
 - 地址池仍使用 `Release(net.IP)` 接口，无法识别过期释放。旧连接延迟释放与同地址新租约之间的代数校验需要扩大 API 范围，本次没有引入。
 - `PacketConn` 的来源地址缓存和 `IP_PKTINFO` 行为保持不变，只复用控制消息缓冲。
-- 竞态测试未因代码失败，实际阻塞原因是执行环境没有 C 编译器。
+- 竞态测试已在补装 `gcc` 后通过。运行环境仍提示 `GOPATH` 和 `GOROOT` 同为 `/root/go`，但未影响测试。
