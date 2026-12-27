@@ -173,6 +173,40 @@ func TestPumpTotalSurvivesTunnelRemoval(t *testing.T) {
 	}
 }
 
+// All traffic has stopped before removal begins. Each snapshot must see
+// every packet exactly once, either in an active tunnel or in retired.
+func TestPumpStatsDuringTunnelRemoval(t *testing.T) {
+	p := NewPump(&discardTUN{}, nil, nil, nil)
+	var tunnels [128]countingTunnel
+	for i := range tunnels {
+		tunnels[i].key = uint32(i)
+		p.AddTunnel(&tunnels[i])
+		p.HandleInbound([]byte{0, 0, 0, byte(i), 0x45}, nil)
+	}
+	want := p.Stats().Total
+	if want.RxPackets != uint64(len(tunnels)) {
+		t.Fatalf("before removal: %+v", want)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range tunnels {
+			p.RemoveTunnel(&tunnels[i])
+		}
+	}()
+	for range tunnels {
+		if got := p.Stats().Total; got != want {
+			t.Errorf("during removal: got %+v, want %+v", got, want)
+			break
+		}
+	}
+	<-done
+	if got := p.Stats().Total; got != want {
+		t.Errorf("after removal: got %+v, want %+v", got, want)
+	}
+}
+
 // A rekey re-registers the same Tunnel under a new inbound key. Its counts must
 // carry over, or a peer's byte total resets every two minutes and the number an
 // operator is watching means nothing.

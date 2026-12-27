@@ -1,48 +1,43 @@
 # l2tp-server 会话交接记录
 
-本轮已按上次交接完成 Linux 数据面的下一项优化，并修复审查中复现的 GRO 包头丢失问题。
+本轮继续审查 Linux GRO、聚合报文交付和隧道流量统计，已完成下列修复和优化。
 
 ## 当前总目标与验收标准
 
-完成低风险、可测试的数据面优化，保持协议、路由、MTU、GSO 和流量整形语义，通过全仓测试、静态检查、竞态测试和 Darwin ARM64 编译检查后提交到本地 `main`，不推送远端。
+保持协议、路由、MTU、GSO 和流量整形语义，以回归测试或基准验证数据面优化，通过全仓测试、静态检查、竞态测试和 Darwin ARM64 编译检查后提交到本地 `main`，不推送远端。
 
 ## 已完成改动清单
 
-- `dataplane/gro_linux.go`、`dataplane/gro_linux_test.go`（`1aed58e`）
-  - `groGroup.canAppend` 拒绝向已经写出、段数为零的组追加载荷。这样即使同批次后续包恰好匹配旧序列号和 IP ID，也会用完整包头重新建组。
-  - `TestGRORestartsAfterBadChecksum` 验证正常段、校验失败段、有效副本按原顺序完整写出。
-- `dataplane/offload_linux.go`、`dataplane/offload_linux_test.go`、`dataplane/gro_linux_test.go`
-  - `onesComplementSum` 每轮处理 16 字节。`sumWordPairs` 用 64 位读取计算相邻 16 位字的和，每轮合并两个 32 位部分，保留初始累加值、进位和奇数尾字节语义。
-  - 新增 `TestOnesComplementSum`，与独立的 ICMP 实现 `checksumAccumulate` 比对原始累加值。新增校验和、TSO 分段及 GRO 批处理基准。
-- 之前的 `3160a83`、`c130fd1`、`57c695b`、`b187a3b` 已完成路由查找、MTU 读锁、入站时间戳、入站绑定查找及 GSO 流量整形旁路优化。
+- `2a26417` 在 `dataplane/gro_linux.go` 的 `groGroup.flush` 记录 TUN 写失败丢失的内层包数。单包记 1，合并帧按段数计。认证接收计数保持不变。
+- `4947780` 在 `dataplane/gro_linux.go` 的 `coalescible` 提前识别 TCP 选项、ECE、CWR 和扩展位。先写出同流已暂存数据，再原样交付这些包，省去无效校验、分组和复制。仍对所有可能合并的段验证 TCP 校验和。
+- `4947780` 在 `dataplane/pump.go` 和 `dataplane/gro_linux.go` 共用 `writeInbound`。MultiTunnel 单个内层包写失败后继续交付其余包。测试和基准在 `dataplane/gro_linux_test.go`、`dataplane/gro_multi_linux_test.go`。
+- `dataplane/pump.go` 的 `Stats` 和 `RemoveTunnel` 用已有的 `mu` 保护活跃与已移除隧道的计数转移，删除 `retiredMu`。`dataplane/counters_test.go` 新增并发移除回归测试。
+- 前几轮已完成路由及 MTU、入站时间戳、入站绑定查找、GSO 整形旁路、GRO 空组重建（`1aed58e`）和分块校验和（`a1f98d3`）优化。
 
 ## 已运行验证与真实结果
 
-- GRO 回归测试在修复前报 `write 2 differs from original packet: got 1000 bytes, want 1040`，修复后通过。定向校验和、TSO、GRO、PumpVnet 和 MultiTunnel 测试连续 5 轮通过。
-- 用临时 Go overlay 逐个比对长度 0 到 65535 的缓冲区，轮换起始偏移和初始累加值，全部通过。仓库内保留快速边界测试。
-- `go test -count=1 ./...`、`go vet ./...`、`CGO_ENABLED=1 go test -race ./dataplane -count=1`、`git diff --check` 通过。
-- `CGO_ENABLED=1 go test -race -count=1 ./...` 通过，全仓常规测试和竞态测试均覆盖 16 个包。
-- `go test -c ./dataplane` 分别针对 Darwin ARM64、Linux amd64、Linux ARMv7 交叉编译成功，仅在 Linux ARM64 运行测试。Go 提示本机 `GOPATH` 和 `GOROOT` 均为 `/root/go`，未修改环境。
-- Linux ARM64 上将两个测试二进制固定到同一 CPU，均包含 GRO 修复，交替各跑 8 轮，单项每轮 200 ms。中位数如下，优化前后均为 0 B/op、0 allocs/op。
+- 修复前 GRO 写失败报 `tun_write drops = 0, want 1` 和 `tun_write drops = 0, want 3`。扩展标志测试报 `got 0 plain writes, want 3`。聚合报文首包写失败时两种入站路径都跳过了第二包。修复后定向测试连续 5 轮通过。
+- 静止流量下并发移除 128 条隧道，旧实现 20 轮中 13 轮出现统计短暂回退。修复后 `TestPumpStatsDuringTunnelRemoval` 普通模式 100 轮和竞态模式 20 轮均通过。
+- `go test -count=1 ./...` 和 `CGO_ENABLED=1 go test -race -count=1 ./...` 各 16 个包通过。`go vet ./...`、`GOOS=darwin GOARCH=arm64 go test -c ./dataplane` 和 `git diff --check` 通过。
+- Linux ARM64 固定同一 CPU，比较 `2a26417` 和 `4947780` 的 GRO 路径，交替各跑 8 轮，每项每轮 300 ms，每批 32 段、每段载荷 1400 字节。以下为每批中位数，前后均为 0 B/op、0 allocs/op。
 
 | 基准 | 优化前 | 优化后 |
 | --- | ---: | ---: |
-| `BenchmarkOnesComplementSum/1400` | 1392 ns | 455 ns |
-| `BenchmarkSegmentTSO4` | 47.02 µs | 18.61 µs |
-| `BenchmarkGROInboundBatch` | 57.95 µs | 30.81 µs |
+| `BenchmarkGROTimestampBatch` | 14.46 µs | 3.81 µs |
+| `BenchmarkGROInboundBatch` | 15.31 µs | 15.12 µs |
 
 ## 未完成事项与下一步第一条指令
 
-本轮验收已完成。若继续数据面审查，先执行
+本轮验收已完成。若继续审查，先执行
 
 ```bash
 git status --short --branch && git log -3 --oneline --decorate
 ```
 
-再核对上面列出的最新文件和提交，选择尚未覆盖、能用基准或回归测试验证的优化。不要重复已经提交的工作。
+核对上述文件与提交后选择下一项可测试的改动，避免重复已有优化。
 
 ## 关键约束与已排雷结论
 
-- 保持本地 `main`，不切换分支、不推送。未改变公共接口、GSO 协商范围或普通出站流量整形行为。
-- TSO 和 GRO 共用校验和函数，单靠两者的往返测试可能漏掉相同的计算错误，需保留独立对照。
-- TSO 和 GRO 基准每批各处理 32 段，每段载荷 1400 字节。GRO 使用内存设备，宿主机调度波动明显，微基准不能直接推断真实隧道吞吐量。
+- 保持本地 `main`，不切换分支、不推送。本轮未改动公共接口和 GSO 协商范围。
+- 带选项的 TCP 段原本也无法合并。提前直写时必须维持同流顺序，并保留每个包独有的选项和标志。
+- 基准使用内存设备，未测实际隧道吞吐量。Darwin ARM64 仅交叉编译。Go 提示本机 `GOPATH` 与 `GOROOT` 相同，未修改环境。

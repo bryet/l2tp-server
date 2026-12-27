@@ -179,16 +179,14 @@ type Pump struct {
 	// this sits on the drop path, which a flood of bad packets makes the
 	// hottest path in the pump.
 	drops [numDropReasons]atomic.Uint64
-	// retired accumulates the counters of tunnels that have been removed, so
-	// the pump-wide total does not go down when a peer disconnects. A total
-	// that goes down is a total nobody can reason about.
-	retired   TunnelStats
-	retiredMu sync.Mutex
 
-	mu     sync.RWMutex
-	byKey  map[uint32]bound // inbound demux, with that tunnel's counters
-	stats  map[Tunnel]*TunnelCounters
-	routes routeTable // outbound, by longest-prefix match
+	mu    sync.RWMutex
+	byKey map[uint32]bound // inbound demux, with that tunnel's counters
+	stats map[Tunnel]*TunnelCounters
+	// retired and stats share mu so a snapshot cannot miss a tunnel while
+	// RemoveTunnel transfers its counters from one to the other.
+	retired TunnelStats
+	routes  routeTable // outbound, by longest-prefix match
 	// mtu is the largest inner packet this path can carry; zero disables the
 	// check entirely.
 	mtu int
@@ -359,9 +357,7 @@ func (p *Pump) RemoveTunnel(t Tunnel) {
 	// them, so the pump-wide figure keeps growing across a peer's whole life
 	// rather than resetting when it disconnects.
 	if c := p.stats[t]; c != nil {
-		p.retiredMu.Lock()
 		p.retired.add(c.Snapshot())
-		p.retiredMu.Unlock()
 		delete(p.stats, t)
 	}
 	p.mu.Unlock()
@@ -644,11 +640,9 @@ func (p *Pump) Stats() PumpStats {
 	for r := DropReason(0); r < numDropReasons; r++ {
 		out.Drops[r.String()] = p.drops[r].Load()
 	}
-	p.retiredMu.Lock()
-	out.Total = p.retired
-	p.retiredMu.Unlock()
 
 	p.mu.RLock()
+	out.Total = p.retired
 	out.Tunnels = len(p.stats)
 	for _, c := range p.stats {
 		out.Total.add(c.Snapshot())
