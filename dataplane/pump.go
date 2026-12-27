@@ -401,11 +401,10 @@ func (p *Pump) HandleInbound(pkt []byte, from *net.UDPAddr) {
 		p.handleInboundMulti(t, c, pkt)
 		return
 	}
-	inner, c, ok := p.decapInbound(pkt, from)
+	inner, ok := p.decapInbound(pkt, from)
 	if !ok {
 		return
 	}
-	c.countRx(len(inner))
 	if _, err := p.writeTUN(inner); err != nil {
 		p.drops[DropTUNWrite].Add(1)
 		if p.log != nil {
@@ -440,7 +439,11 @@ func (p *Pump) multiTunnelFor(pkt []byte, from *net.UDPAddr) (MultiTunnel, *Tunn
 // noteInbound records authenticated inbound activity for the liveness check.
 // It exists so the two aggregated-decap paths -- the plain one here and the GRO
 // one in gro_linux.go -- cannot drift on which of them remembers to.
-func (p *Pump) noteInbound() { p.lastInbound.Store(time.Now().UnixNano()) }
+func (p *Pump) noteInbound() int64 {
+	now := time.Now().UnixNano()
+	p.lastInbound.Store(now)
+	return now
+}
 
 // handleInboundMulti delivers every inner packet one aggregated datagram holds.
 func (p *Pump) handleInboundMulti(t MultiTunnel, c *TunnelCounters, pkt []byte) {
@@ -453,7 +456,7 @@ func (p *Pump) handleInboundMulti(t MultiTunnel, c *TunnelCounters, pkt []byte) 
 		return
 	}
 	p.multiScratch = inners[:0]
-	p.noteInbound()
+	now := p.noteInbound()
 	for _, inner := range inners {
 		if len(inner) == 0 {
 			continue
@@ -461,7 +464,7 @@ func (p *Pump) handleInboundMulti(t MultiTunnel, c *TunnelCounters, pkt []byte) 
 		// Counted per inner packet, not per datagram: an aggregating format
 		// carries several, and counting the datagram would make an IP-TFS
 		// tunnel report a fraction of the packets it actually delivered.
-		c.countRx(len(inner))
+		c.countRxAt(len(inner), now)
 		if _, err := p.writeTUN(inner); err != nil {
 			p.drops[DropTUNWrite].Add(1)
 			if p.log != nil {
@@ -495,20 +498,21 @@ func (p *Pump) HandleInboundBatch(pkts [][]byte, froms []*net.UDPAddr) {
 }
 
 // decapInbound demuxes and decapsulates one inbound protected datagram,
-// updating the tunnel's return address from from when given. It returns the
-// inner IP packet and whether there is one to deliver.
-func (p *Pump) decapInbound(pkt []byte, from *net.UDPAddr) ([]byte, *TunnelCounters, bool) {
+// updating the tunnel's return address from from when given. It accounts for
+// authenticated traffic and returns the inner IP packet and whether there is
+// one to deliver.
+func (p *Pump) decapInbound(pkt []byte, from *net.UDPAddr) ([]byte, bool) {
 	key, ok := p.demux(pkt)
 	if !ok {
 		p.drops[DropNoKey].Add(1)
-		return nil, nil, false // no tunnel key in this packet
+		return nil, false // no tunnel key in this packet
 	}
 	p.mu.RLock()
 	b := p.byKey[key]
 	p.mu.RUnlock()
 	if b.t == nil {
 		p.drops[DropUnknownKey].Add(1)
-		return nil, nil, false // unknown key
+		return nil, false // unknown key
 	}
 	if from != nil {
 		if u, ok := b.t.(interface{ SetPeerAddr(*net.UDPAddr) }); ok {
@@ -521,20 +525,21 @@ func (p *Pump) decapInbound(pkt []byte, from *net.UDPAddr) ([]byte, *TunnelCount
 		if p.log != nil {
 			p.log.Warnf("dataplane: decap key %#x failed: %v", key, err)
 		}
-		return nil, nil, false
+		return nil, false
 	}
 	// Authenticated inbound activity — record it for liveness before the
 	// keepalive short-circuit below, so a keepalive counts as proof of life.
-	p.lastInbound.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	p.lastInbound.Store(now)
+	b.c.countRxAt(len(inner), now)
 	if len(inner) == 0 {
 		// An authenticated packet with no inner payload: a WireGuard keepalive.
 		// It kept the tunnel and any NAT binding alive by arriving; there is
 		// nothing to deliver to the TUN -- but it is proof of life, so the
 		// tunnel's last-seen moves even though its byte count does not.
-		b.c.countRx(0)
-		return nil, nil, false
+		return nil, false
 	}
-	return inner, b.c, true
+	return inner, true
 }
 
 // Run reads packets from the TUN device, routes each to the tunnel whose client

@@ -59,12 +59,20 @@ type TunnelCounters struct {
 
 // countRx records an authenticated inbound packet of n inner bytes.
 func (c *TunnelCounters) countRx(n int) {
+	c.countRxAt(n, time.Now().UnixNano())
+}
+
+// countRxAt records an authenticated inbound packet at an already captured
+// timestamp. Inbound decapsulation has to update both the pump-wide liveness
+// clock and this tunnel's last-seen clock, so sharing that timestamp avoids a
+// second clock read on every authenticated packet.
+func (c *TunnelCounters) countRxAt(n int, now int64) {
 	if c == nil {
 		return
 	}
 	c.rxPackets.Add(1)
 	c.rxBytes.Add(uint64(n))
-	c.lastSeen.Store(time.Now().UnixNano())
+	c.lastSeen.Store(now)
 }
 
 // countTx records an outbound packet of n inner bytes.

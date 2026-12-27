@@ -108,14 +108,14 @@ func (p *Pump) handleInboundBatchGRO(pkts [][]byte, froms []*net.UDPAddr) bool {
 			p.groMulti(t, mt, c, pkt)
 			continue
 		}
-		inner, c, ok := p.decapInbound(pkt, from)
+		inner, ok := p.decapInbound(pkt, from)
 		if !ok {
 			continue
 		}
-		// Counted here rather than at the TUN write, because coalescing means
-		// one write can carry several packets: counting writes would report a
-		// GRO-enabled server as moving a fraction of the traffic it moved.
-		c.countRx(len(inner))
+		// decapInbound has already counted the authenticated packet before this
+		// path decides whether several packets can share one TUN write. Counting
+		// writes would report a GRO-enabled server as moving a fraction of the
+		// traffic it moved.
 		if !t.add(p, inner) {
 			// Not coalescible (or its checksum did not verify): deliver as-is,
 			// in arrival order.
@@ -146,14 +146,14 @@ func (p *Pump) groMulti(t *groTable, mt MultiTunnel, c *TunnelCounters, pkt []by
 		return
 	}
 	p.multiScratch = inners[:0]
-	p.noteInbound()
+	now := p.noteInbound()
 	for _, inner := range inners {
 		if len(inner) == 0 {
 			continue
 		}
 		// Per inner packet, as handleInboundMulti counts: counting datagrams
 		// would report an IP-TFS tunnel moving a fraction of what it moved.
-		c.countRx(len(inner))
+		c.countRxAt(len(inner), now)
 		if t.add(p, inner) {
 			continue
 		}
