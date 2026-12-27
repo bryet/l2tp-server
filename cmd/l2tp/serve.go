@@ -49,7 +49,9 @@ const maxConfigBytes = 4 << 20
 // Read through the opened descriptor and cap the read as well as Stat, so file
 // growth between validation and reading cannot bypass the size limit.
 func readConfig(path string, warnings io.Writer) ([]byte, error) {
-	f, err := os.Open(path)
+	// A misconfigured path can point to a FIFO with no writer. Open without
+	// waiting so we can reject it after checking the opened file's type.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

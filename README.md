@@ -16,7 +16,7 @@ cd l2tp-server-linux-amd64
 
 ### 从源码构建
 
-在 Linux 上使用 Go 1.27.3 或更新版本。在项目根目录执行以下命令。
+在 Linux 上使用 Go 1.27.5 或更新版本。在项目根目录执行以下命令。
 
 ```sh
 tags='with_quic,with_grpc,with_utls,with_acme,with_gvisor,with_tailscale,with_openconnect,with_openvpn,badlinkname,tfogo_checklinkname0'
@@ -28,7 +28,7 @@ GOWORK=off go build -mod=readonly -tags "$tags" -ldflags '-checklinkname=0' -o b
 
 ### 配置与启动
 
-替换[示例配置](doc/usage/config.example.json)中的服务器地址、PSK 和用户凭据，在当前目录保存为权限为 `0600` 的 `config.json`。根据安装方式选择启动命令。
+将[示例配置](doc/usage/config.example.json)复制为当前目录下权限为 `0600` 的 `config.json`。在副本中替换服务器地址，填写留空的 PSK、用户名和密码，再按安装方式启动。
 
 | 运行目录 | 启动命令 |
 | --- | --- |

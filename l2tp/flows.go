@@ -95,6 +95,12 @@ type budgetConn struct {
 	lease *flowLease
 }
 
+// Let sing-box find the underlying CloseWrite on download EOF. A half-close
+// must keep both the upload and its lease alive.
+func (c *budgetConn) Upstream() any           { return c.Conn }
+func (c *budgetConn) ReaderReplaceable() bool { return true }
+func (c *budgetConn) WriterReplaceable() bool { return true }
+
 func (c *budgetConn) Close() error { err := c.Conn.Close(); c.lease.close(err); return err }
 
 type budgetPacketConn struct {

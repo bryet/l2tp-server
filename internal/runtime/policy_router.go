@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 
 	mDNS "github.com/miekg/dns"
@@ -43,6 +44,7 @@ type policyGeneration struct {
 	mu      sync.Mutex
 	refs    int
 	retired bool
+	owner   *policyRouter // set before publication and read only at retirement
 	impact  policyImpact
 	flows   map[io.Closer]string
 	runtime *policyRuntime
@@ -55,7 +57,20 @@ func (g *policyGeneration) release() {
 	closeNow := g.retired && g.refs == 0
 	g.mu.Unlock()
 	if closeNow {
-		go g.runtime.close()
+		go g.closeRetired()
+	}
+}
+
+func (g *policyGeneration) closeRetired() {
+	_ = g.runtime.close()
+	// Keep the generation visible to shutdown until cleanup finishes, even
+	// when the last connection drains long after the final policy update.
+	if r := g.owner; r != nil {
+		r.mu.Lock()
+		if i := slices.Index(r.all, g); i >= 0 {
+			r.all = slices.Delete(r.all, i, i+1)
+		}
+		r.mu.Unlock()
 	}
 }
 
@@ -94,7 +109,7 @@ func (g *policyGeneration) retire(impact policyImpact) {
 		_ = conn.Close()
 	}
 	if closeNow {
-		g.runtime.close()
+		g.closeRetired()
 	}
 }
 

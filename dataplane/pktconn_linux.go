@@ -142,8 +142,9 @@ func (p *PacketConn) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
 	}
 
 	oob := p.readOOB.Get().([]byte)
+	// Keep the control data private until the destination has been parsed.
+	defer p.readOOB.Put(oob)
 	n, oobn, _, from, err := p.conn.ReadMsgUDP(b, oob)
-	p.readOOB.Put(oob)
 	if err != nil {
 		return n, from, err
 	}
@@ -185,6 +186,7 @@ func (p *PacketConn) ReadBatch(bufs [][]byte, sizes []int, froms []*net.UDPAddr)
 		msgs[i].OOB = msgs[i].OOB[:cap(msgs[i].OOB)]
 	}
 	n, err := p.batch.ReadBatch(msgs, 0)
+	n = max(n, 0) // recvmmsg can return -1 on error.
 	for i := range n {
 		sizes[i] = msgs[i].N
 		from, _ := msgs[i].Addr.(*net.UDPAddr)
@@ -198,11 +200,11 @@ func (p *PacketConn) ReadBatch(bufs [][]byte, sizes []int, froms []*net.UDPAddr)
 	return n, err
 }
 
-// WriteBatch sends every packet in pkts to to — one sendmmsg for the lot —
+// WriteBatch sends every packet in pkts to the peer, usually in one sendmmsg,
 // pinning the reply source exactly as WriteToUDP does when the peer's local
 // address is known (one lookup for the batch; each message carries the same
 // IP_PKTINFO control data). It returns the number of packets the kernel
-// accepted.
+// accepted. Pass nil for a connected socket's peer.
 //
 // Like the pump's send path generally, WriteBatch must not be called
 // concurrently with itself — the scratch state assumes the one sending
@@ -224,20 +226,13 @@ func (p *PacketConn) WriteBatch(pkts [][]byte, to *net.UDPAddr) (int, error) {
 		p.wbatchMsgs = msgs
 	}
 	msgs := p.wbatchMsgs[:len(pkts)]
+	dst := batchDestination(to)
 	for i, pkt := range pkts {
 		msgs[i].Buffers = append(msgs[i].Buffers[:0], pkt)
-		msgs[i].Addr = to
+		msgs[i].Addr = dst
 		msgs[i].OOB = oob
 	}
-	sent := 0
-	for sent < len(pkts) {
-		n, err := p.batch.WriteBatch(msgs[sent:], 0)
-		sent += n
-		if err != nil {
-			return sent, err
-		}
-	}
-	return sent, nil
+	return writeAllMessages(p.batch, msgs)
 }
 
 // WriteToUDP sends a datagram, from the address this peer last reached us on

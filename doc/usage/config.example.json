@@ -7,10 +7,10 @@
       "listen": "0.0.0.0",
       "listen_port": 500,
       "public_ip": "192.0.2.10",
-      "psk": "replace-with-a-random-psk",
+      "psk": "",
       "pool": "10.20.0.0/24",
       "users": [
-        { "name": "vpn-user", "password": "replace-with-a-random-password" }
+        { "name": "", "password": "" }
       ]
     }
   ],

@@ -62,6 +62,7 @@ func (u *PolicyUpdate) publish() error {
 	}
 	previous := append([]*policyGeneration(nil), r.all...)
 	g := u.runtime.generation
+	g.owner = r
 	r.current = g
 	r.all = append(r.all, g)
 	r.mu.Unlock()
@@ -71,19 +72,6 @@ func (u *PolicyUpdate) publish() error {
 	for _, old := range previous {
 		old.retire(u.impact)
 	}
-	r.mu.Lock()
-	live := r.all[:0]
-	for _, old := range r.all {
-		old.mu.Lock()
-		keep := !old.runtime.closed.Load()
-		old.mu.Unlock()
-		if keep {
-			live = append(live, old)
-		}
-	}
-	clear(r.all[len(live):])
-	r.all = live
-	r.mu.Unlock()
 	return nil
 }
 

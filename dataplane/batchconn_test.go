@@ -58,11 +58,27 @@ func TestBatchConnRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBatchConnWriteBatchLarge(t *testing.T) {
+	send, recv, stop := benchUDPPair(t)
+	defer stop()
+	drain(recv)
+
+	// Exceed Linux's limit of 1024 messages per sendmmsg call.
+	pkts := make([][]byte, 1025)
+	for i := range pkts {
+		pkts[i] = []byte("x")
+	}
+	n, err := NewBatchConn(send).WriteBatch(pkts, nil)
+	if err != nil || n != len(pkts) {
+		t.Fatalf("WriteBatch = (%d, %v), want (%d, nil)", n, err, len(pkts))
+	}
+}
+
 // benchUDPPair sets up a connected sender socket and its receiver with large
 // buffers. The caller owns the receive side: send benchmarks start drain to
 // throw the datagrams away, the receive benchmarks read them as the measured
 // work. stop tears both down.
-func benchUDPPair(b *testing.B) (send, recv *net.UDPConn, stop func()) {
+func benchUDPPair(b testing.TB) (send, recv *net.UDPConn, stop func()) {
 	b.Helper()
 	recv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

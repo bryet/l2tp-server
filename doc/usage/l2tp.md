@@ -2,7 +2,7 @@
 
 ## 服务端
 
-按 [README](../../README.md#编译与使用) 解压发布包或从源码构建。以 [config.example.json](config.example.json) 为模板，在运行目录创建权限为 `0600` 的 `config.json`。替换示例地址和凭据后，按安装方式启动。
+按 [README](../../README.md#编译与使用) 解压发布包或从源码构建。以 [config.example.json](config.example.json) 为模板，在运行目录创建权限为 `0600` 的 `config.json`。替换 `public_ip` 示例地址，填写 `psk` 和 `users` 中的 `name`、`password`。任一凭据字段留空都会导致启动失败。
 
 - 在发布包解压出的目录运行 `./l2tp-server -config config.json`。
 - 在源码根目录运行 `./bin/l2tp -config config.json`。

@@ -18,9 +18,8 @@
 //
 // # Format
 //
-//	# comments and blank lines are ignored
-//	alice:hunter2
-//	bob:$2a$12$Nt3s0Vk5r5Yy1ZfE9nQe8u6mQ0oPq7wXjK2sL1dR4tB8vC3nM5xGa
+// Each entry has the form username:secret. Blank lines and lines starting
+// with # are ignored.
 //
 // The username is everything before the first colon, trimmed. The secret is
 // everything after it, verbatim: a password ending in a space is a password,

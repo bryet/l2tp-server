@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
 	"github.com/sagernet/gvisor/pkg/tcpip/header"
 	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
+	"github.com/sagernet/gvisor/pkg/tcpip/link/loopback"
 	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
 	gs "github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
@@ -24,6 +25,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -181,6 +183,75 @@ func TestSessionStackTCPUDPAndIdentity(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestSessionTCPHalfCloseKeepsUploadAndLease(t *testing.T) {
+	s := gs.New(gs.Options{
+		NetworkProtocols:   []gs.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []gs.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	defer s.Destroy()
+	if err := s.CreateNIC(1, loopback.New()); err != nil {
+		t.Fatal(err)
+	}
+	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 20, 0, 2}), Port: 8080}
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: addr.Addr.WithPrefix()}, gs.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	listener, err := gonet.ListenTCP(s, addr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, listener.Shutdown)
+	defer stop()
+	client, err := gonet.DialContextTCP(ctx, s, addr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := &admissionRouter{}
+	h := &sessionHandler{inbound: &Inbound{router: router}, user: "alice", ctx: ctx}
+	defer h.close()
+	h.NewConnectionEx(ctx, conn, M.Socksaddr{}, M.Socksaddr{}, nil)
+	deadline, _ := ctx.Deadline()
+	client.SetDeadline(deadline)
+	router.tcp.SetDeadline(deadline)
+
+	// On download EOF sing-box closes only the write side if available.
+	writer, _ := N.UnwrapCountWriter(router.tcp, nil)
+	if closer, ok := N.UnwrapWriter(writer).(N.WriteCloser); ok {
+		err = closer.CloseWrite()
+	} else {
+		err = router.tcp.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.inbound.budget.flows != 1 {
+		t.Fatal("download EOF released the active upload's lease")
+	}
+	var b [1]byte
+	if n, err := client.Read(b[:]); n != 0 || err != io.EOF {
+		t.Fatalf("expected download EOF, got %d, %v", n, err)
+	}
+	if _, err := client.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(router.tcp, b[:]); err != nil || b[0] != 'x' {
+		t.Fatalf("upload after download EOF: %q, %v", b, err)
+	}
+	router.tcp.Close()
+	if h.inbound.budget.flows != 0 {
+		t.Fatal("full close retained the lease")
 	}
 }
 

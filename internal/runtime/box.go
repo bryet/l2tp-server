@@ -216,6 +216,7 @@ func NewBox(options Options) (_ *Box, err error) {
 	service.MustRegister[adapter.CertificateProviderManager](ctx, certificateProviderManager)
 	initialPolicy := newPolicyRuntime(ctx, logFactory.Logger())
 	dispatcher := &policyRouter{current: initialPolicy.generation, all: []*policyGeneration{initialPolicy.generation}}
+	initialPolicy.generation.owner = dispatcher
 	scope.Add(dispatcher.shutdown)
 	initialPolicy.transports = dnsTransportManager
 	initialPolicy.outbound = outboundManager

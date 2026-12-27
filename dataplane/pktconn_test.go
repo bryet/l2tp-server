@@ -7,8 +7,12 @@
 package dataplane
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -103,6 +107,59 @@ func TestPacketConnRepliesFromTheAddressContacted(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPacketConnConcurrentReadersPreserveDestination(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := NewPacketConn(server)
+	defer pc.Close()
+	if !pc.PreservesSource() {
+		t.Skip("IP_PKTINFO unavailable")
+	}
+
+	// Each peer contacts exactly one local address. Interleave their packets
+	// so a reader reusing another's control buffer can mix up destinations.
+	var clients [4]*net.UDPConn
+	for i := range clients {
+		dst := &net.UDPAddr{IP: net.IPv4(127, 0, 0, byte(i+1)), Port: server.LocalAddr().(*net.UDPAddr).Port}
+		clients[i], err = net.DialUDP("udp4", nil, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clients[i].Close()
+	}
+	const rounds = 8
+	for range rounds {
+		for i, client := range clients {
+			if _, err := client.Write([]byte{byte(i + 1)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := pc.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range clients {
+		wg.Go(func() {
+			var b [1]byte
+			for range rounds {
+				n, from, err := pc.ReadFromUDP(b[:])
+				if err != nil || n != 1 {
+					t.Errorf("ReadFromUDP = %d, %v", n, err)
+					return
+				}
+				want := netip.AddrFrom4([4]byte{127, 0, 0, b[0]})
+				if got, _ := pc.lookup(from); got != want {
+					t.Errorf("peer %v contacted %v, remembered %v", from, want, got)
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // ReadBatch must recover every datagram with its size and source intact, in
@@ -214,6 +271,85 @@ func TestPacketConnReadBatchPreservesSource(t *testing.T) {
 				t.Errorf("contacted %s but the reply came from %s", target, got)
 			}
 		})
+	}
+}
+
+func TestReadBatchTimeoutReturnsZero(t *testing.T) {
+	_, recv, stop := benchUDPPair(t)
+	defer stop()
+	bufs := [][]byte{make([]byte, 8)}
+	sizes := []int{-1}
+	froms := make([]*net.UDPAddr, 1)
+	for _, name := range []string{"BatchConn", "PacketConn"} {
+		t.Run(name, func(t *testing.T) {
+			if err := recv.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			var err error
+			if name == "BatchConn" {
+				n, err = NewBatchConn(recv).ReadBatch(bufs, sizes)
+			} else {
+				n, err = NewPacketConn(recv).ReadBatch(bufs, sizes, froms)
+			}
+			if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) || sizes[0] != -1 || froms[0] != nil {
+				t.Fatalf("ReadBatch = %d, %v, size=%d, from=%v", n, err, sizes[0], froms[0])
+			}
+		})
+	}
+}
+
+func TestWriteBatchConnectedPeer(t *testing.T) {
+	send, recv, stop := benchUDPPair(t)
+	defer stop()
+	var peer *net.UDPAddr
+	for _, name := range []string{"BatchConn", "PacketConn"} {
+		t.Run(name, func(t *testing.T) {
+			pkts := [][]byte{[]byte(name)}
+			var n int
+			var err error
+			if name == "BatchConn" {
+				n, err = NewBatchConn(send).WriteBatch(pkts, peer)
+			} else {
+				n, err = NewPacketConn(send).WriteBatch(pkts, peer)
+			}
+			if n != 1 || err != nil {
+				t.Fatalf("WriteBatch = %d, %v", n, err)
+			}
+			if err := recv.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var b [32]byte
+			if n, err := recv.Read(b[:]); err != nil || string(b[:n]) != name {
+				t.Fatalf("read = %d, %v, data=%q", n, err, b[:n])
+			}
+		})
+	}
+}
+
+func TestWriteBatchPartialError(t *testing.T) {
+	recv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recv.Close()
+	send, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer send.Close()
+	dst := recv.LocalAddr().(*net.UDPAddr)
+
+	// Linux sendmmsg reports just the successful prefix. The next call
+	// exposes the oversized datagram's error without sending anything.
+	pkts := [][]byte{[]byte("ok"), make([]byte, 1<<16)}
+	n, err := NewBatchConn(send).WriteBatch(pkts, dst)
+	if n != 1 || !errors.Is(err, syscall.EMSGSIZE) {
+		t.Errorf("BatchConn.WriteBatch = (%d, %v), want (1, EMSGSIZE)", n, err)
+	}
+	n, err = NewPacketConn(send).WriteBatch(pkts, dst)
+	if n != 1 || !errors.Is(err, syscall.EMSGSIZE) {
+		t.Errorf("PacketConn.WriteBatch = (%d, %v), want (1, EMSGSIZE)", n, err)
 	}
 }
 

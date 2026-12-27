@@ -2,9 +2,12 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -93,6 +96,101 @@ func commitTestPolicy(r *policyRouter, candidate *policyRuntime) error {
 	base := r.current
 	r.mu.Unlock()
 	return (&PolicyUpdate{box: &Box{policy: r}, base: base, runtime: candidate}).Commit()
+}
+
+func TestPolicyRouterReleasesDrainedGenerations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &policyRouter{}
+		publish := func() {
+			t.Helper()
+			if err := commitTestPolicy(r, policyShutdownRuntime(t)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// DNS-only updates preserve references held by earlier connections.
+		publish()
+		first := r.acquire()
+		publish()
+		second := r.acquire()
+		publish()
+		current := r.current
+
+		// Shutdown must still see a generation while its cleanup is blocked.
+		finish := make(chan struct{})
+		second.runtime.scope.Add(func() error { <-finish; return nil })
+		second.release()
+		synctest.Wait()
+		if !slices.Equal(r.all, []*policyGeneration{first, second, current}) {
+			t.Error("router dropped a generation before cleanup finished")
+		}
+
+		// Drain out of order, without another update to trigger cleanup.
+		close(finish)
+		synctest.Wait()
+		if !second.runtime.closed.Load() || first.runtime.closed.Load() || current.runtime.closed.Load() {
+			t.Fatal("draining a generation closed the wrong policy")
+		}
+		if !slices.Equal(r.all, []*policyGeneration{first, current}) {
+			t.Fatalf("router retained %d generations after the middle policy closed, want 2", len(r.all))
+		}
+		first.release()
+		synctest.Wait()
+		if !first.runtime.closed.Load() || !slices.Equal(r.all, []*policyGeneration{current}) || r.current != current {
+			t.Fatal("router should retain only the current policy after all old references drain")
+		}
+	})
+}
+
+func TestPolicyShutdownWaitsForRetiredCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &policyRouter{}
+		first := policyShutdownRuntime(t)
+		old, current := policyShutdownRuntime(t), policyShutdownRuntime(t)
+		if err := commitTestPolicy(r, first); err != nil {
+			t.Fatal(err)
+		}
+		firstRef := r.acquire()
+		defer firstRef.release()
+		// Closing the first policy signals that shutdown took its snapshot
+		// while cleanup of the next policy was still blocked.
+		snapshotTaken := make(chan struct{})
+		first.scope.Add(func() error { close(snapshotTaken); return nil })
+		if err := commitTestPolicy(r, old); err != nil {
+			t.Fatal(err)
+		}
+		held := r.acquire()
+		if err := commitTestPolicy(r, current); err != nil {
+			t.Fatal(err)
+		}
+		cleanupErr := errors.New("policy cleanup failed")
+		finish := make(chan struct{})
+		allowCleanup := sync.OnceFunc(func() { close(finish) })
+		defer allowCleanup()
+		cleanupStarted := make(chan struct{})
+		old.scope.Add(func() error {
+			close(cleanupStarted)
+			<-finish
+			return cleanupErr
+		})
+		held.release()
+		<-cleanupStarted
+
+		stopped := make(chan error, 1)
+		go func() { stopped <- r.shutdown() }()
+		select {
+		case err := <-stopped:
+			t.Fatalf("shutdown returned before retired policy cleanup finished: %v", err)
+		case <-snapshotTaken:
+		}
+		allowCleanup()
+		if err := <-stopped; !errors.Is(err, cleanupErr) {
+			t.Fatalf("shutdown returned %v, want %v", err, cleanupErr)
+		}
+		synctest.Wait()
+		if !first.closed.Load() || !old.closed.Load() || !current.closed.Load() || len(r.all) != 0 {
+			t.Fatal("shutdown did not release all policies")
+		}
+	})
 }
 
 func TestPolicyConcurrentSessionPublicationAndRetirement(t *testing.T) {

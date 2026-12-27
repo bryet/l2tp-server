@@ -42,12 +42,21 @@ func (d *packetDevice) Read(b []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	defer pkt.DecRef()
-	view := pkt.ToView()
-	defer view.Release()
-	if view.Size() > len(b) {
+	if pkt.Size() > len(b) {
 		return 0, io.ErrShortBuffer
 	}
-	return copy(b, view.AsSlice()), nil
+	views, skip := pkt.AsViewList()
+	n := 0
+	for view := views.Front(); view != nil; view = view.Next() {
+		src := view.AsSlice()
+		if skip >= len(src) {
+			skip -= len(src)
+			continue
+		}
+		n += copy(b[n:], src[skip:])
+		skip = 0
+	}
+	return n, nil
 }
 func (d *packetDevice) Write(b []byte) (int, error) {
 	if d.ctx.Err() != nil {

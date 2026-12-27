@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"io"
 	"net"
 
 	xipv4 "golang.org/x/net/ipv4"
@@ -34,7 +35,8 @@ func NewBatchConn(conn *net.UDPConn) *BatchConn {
 
 // WriteBatch sends every packet in pkts using as few syscalls as the platform
 // allows. On a connected socket pass to == nil; otherwise every datagram is sent
-// to to. It returns the number of datagrams the kernel accepted.
+// to that address. It returns the number of datagrams the kernel accepted,
+// including any sent before an error.
 func (b *BatchConn) WriteBatch(pkts [][]byte, to net.Addr) (int, error) {
 	if len(pkts) == 0 {
 		return 0, nil
@@ -43,13 +45,41 @@ func (b *BatchConn) WriteBatch(pkts [][]byte, to net.Addr) (int, error) {
 		b.wmsgs = make([]xipv4.Message, len(pkts))
 	}
 	msgs := b.wmsgs[:len(pkts)]
+	to = batchDestination(to)
 	for i, p := range pkts {
 		// Reuse each Message's Buffers slice rather than allocating a new
 		// [][]byte per datagram.
 		msgs[i].Buffers = append(msgs[i].Buffers[:0], p)
 		msgs[i].Addr = to
 	}
-	return b.pc.WriteBatch(msgs, 0)
+	return writeAllMessages(b.pc, msgs)
+}
+
+// A nil *net.UDPAddr boxed in net.Addr is non-nil. x/net needs a nil
+// interface to use the connected socket's peer without marshaling an address.
+func batchDestination(to net.Addr) net.Addr {
+	if addr, ok := to.(*net.UDPAddr); ok && addr == nil {
+		return nil
+	}
+	return to
+}
+
+// x/net may send only a prefix on Linux and sends one message per call
+// elsewhere. Resume at the first unsent message until an error or completion.
+func writeAllMessages(pc *xipv4.PacketConn, msgs []xipv4.Message) (int, error) {
+	sent := 0
+	for sent < len(msgs) {
+		n, err := pc.WriteBatch(msgs[sent:], 0)
+		// On error x/net can pass through sendmmsg's -1 return value.
+		sent += max(n, 0)
+		if err != nil {
+			return sent, err
+		}
+		if n <= 0 {
+			return sent, io.ErrShortWrite
+		}
+	}
+	return sent, nil
 }
 
 // ReadBatch receives up to len(bufs) datagrams, one per entry of bufs, with as
@@ -68,6 +98,8 @@ func (b *BatchConn) ReadBatch(bufs [][]byte, sizes []int) (n int, err error) {
 		msgs[i].Buffers = append(msgs[i].Buffers[:0], bufs[i])
 	}
 	n, err = b.pc.ReadBatch(msgs, 0)
+	// x/net can return recvmmsg's -1 when a pending read times out.
+	n = max(n, 0)
 	for i := 0; i < n; i++ {
 		sizes[i] = msgs[i].N
 	}
