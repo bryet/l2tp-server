@@ -30,4 +30,6 @@
 
 [同一控制隧道的双账号跨 peer 切换](l2tp-shared-carrier.md) 记录了两个 PPP 账号的重挑战、旧 SA 删除时序和逐线 TCP 回显。该测试使用临时副本与回环网络。固件实测范围见 [爱快 3.7.14 多拨验收](ikuai-3.7.14.md)。
 
-[爱快 3.7.14 QEMU 持续复测](ikuai-3.7.14-qemu-retest.md)记录三线多拨、B 单独重拨和 4 次双端关联的 SA 删除。B 的旧 SA 删除后仍有备用承载，约 13 秒后另一 peer 通过原账号重挑战。失去全部承载后的恢复仍待固件验证。原始脱敏表见 `bin/ikuai-3.7.14-qemu-retest.zip`，删除时序及复核脚本见 `bin/ikuai-3.7.14-qemu-delete-audit.zip`。
+[爱快 3.7.14 QEMU 持续复测](ikuai-3.7.14-qemu-retest.md)记录三线多拨、B 单独重拨和 4 次双端关联的 SA 删除。B 的旧 SA 删除后仍有备用承载，约 13 秒后另一 peer 通过原账号重挑战。该轮未失去全部承载。原始脱敏表见 `bin/ikuai-3.7.14-qemu-retest.zip`，删除时序及复核脚本见 `bin/ikuai-3.7.14-qemu-delete-audit.zip`。
+
+[爱快 3.7.14 失去全部可用承载后的恢复](ikuai-3.7.14-sole-carrier.md)记录两次原 TCP 连接恢复。临时服务端主动撤下唯一 SA 后，新 peer 验证成功。爱快发出 Delete 后，同一 peer 先更新 SA，原连接在下一次跨 peer 验证前已恢复。
