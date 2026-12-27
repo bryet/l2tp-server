@@ -33,3 +33,7 @@
 [爱快 3.7.14 QEMU 持续复测](ikuai-3.7.14-qemu-retest.md)记录三线多拨、B 单独重拨和 4 次双端关联的 SA 删除。B 的旧 SA 删除后仍有备用承载，约 13 秒后另一 peer 通过原账号重挑战。该轮未失去全部承载。原始脱敏表见 `bin/ikuai-3.7.14-qemu-retest.zip`，删除时序及复核脚本见 `bin/ikuai-3.7.14-qemu-delete-audit.zip`。
 
 [爱快 3.7.14 失去全部可用承载后的恢复](ikuai-3.7.14-sole-carrier.md)记录两次原 TCP 连接恢复。临时服务端主动撤下唯一 SA 后，新 peer 验证成功。爱快发出 Delete 后，同一 peer 先更新 SA，原连接在下一次跨 peer 验证前已恢复。
+
+[爱快 3.7.14 主动删除唯一 SA 后由新 peer 接管](ikuai-3.7.14-delete-recovery.md)记录一次受控恢复和两次超时。临时服务端将主动续期推迟 15 秒后，A 的原 TCP 在新 peer 验证通过后恢复。另两轮中回显端在探测超时后才读到请求。脱敏表和复核脚本见 `bin/ikuai-3.7.14-delete-recovery.zip`。
+
+[爱快 3.7.14 取消主动续期等待后的 TCP 超时](ikuai-3.7.14-renewal-control.md)与上轮 `delay25` 对照，保留对新 peer 首包的 25 秒等待。原 peer 在删除后约 714 毫秒登记新 SA，回显端在探测超时前 19.172 秒已读到请求，但探测端仍未收到对应回包。
