@@ -586,6 +586,7 @@ func (p *Pump) routeOutbound(pkt []byte) {
 	if t != nil {
 		c = p.stats[t]
 	}
+	mtu := p.mtu
 	p.mu.RUnlock()
 	if t == nil {
 		p.drops[DropNoRoute].Add(1)
@@ -598,7 +599,6 @@ func (p *Pump) routeOutbound(pkt []byte) {
 	// is waiting to be told the path MTU, and an ICMP fragmentation-needed
 	// written back to the TUN is how it learns. Without it the tunnel comes up,
 	// small packets work, and anything large hangs forever with no diagnostic.
-	mtu := p.innerMTU()
 	if mtu > 0 && NeedsFragmentation(pkt, mtu) {
 		p.drops[DropTooBig].Add(1)
 		if reply := FragNeeded(pkt, mtu); reply != nil {
@@ -685,13 +685,6 @@ func (p *Pump) SetInnerMTU(mtu int) {
 	p.mu.Lock()
 	p.mtu = mtu
 	p.mu.Unlock()
-}
-
-// innerMTU reads the current inner MTU.
-func (p *Pump) innerMTU() int {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.mtu
 }
 
 // Close stops the pump.

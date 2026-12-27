@@ -96,17 +96,33 @@ func (t *routeTable) node(p netip.Prefix) *routeNode {
 // lookup returns the tunnel whose prefix matches a most specifically, or nil.
 // The address family selects the trie; the walk length is the family's bit width.
 func (t *routeTable) lookup(a netip.Addr) Tunnel {
+	if !a.IsValid() {
+		return nil
+	}
 	n := *t.rootFor(a, false)
-	bits := a.BitLen() // 32 for v4, 128 for v6
 	var best Tunnel
+	if a.Is4() {
+		bits := a.As4()
+		for i := 0; n != nil; i++ {
+			if n.set {
+				best = n.val
+			}
+			if i == 32 {
+				break
+			}
+			n = n.child[(bits[i>>3]>>(7-uint(i&7)))&1]
+		}
+		return best
+	}
+	bits := a.As16()
 	for i := 0; n != nil; i++ {
 		if n.set {
 			best = n.val
 		}
-		if i == bits {
+		if i == 128 {
 			break
 		}
-		n = n.child[addrBit(a, i)]
+		n = n.child[(bits[i>>3]>>(7-uint(i&7)))&1]
 	}
 	return best
 }

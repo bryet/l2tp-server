@@ -80,6 +80,7 @@ func (p *Pump) sendSegments(segs [][]byte, outs [][]byte) [][]byte {
 	if t != nil {
 		c = p.stats[t]
 	}
+	mtu := p.mtu
 	p.mu.RUnlock()
 	if t == nil {
 		p.drops[DropNoRoute].Add(1)
@@ -89,7 +90,6 @@ func (p *Pump) sendSegments(segs [][]byte, outs [][]byte) [][]byte {
 	// The kernel sizes segments to the interface MTU, but path MTU discovery
 	// may have learned a smaller inner MTU. One fragmentation-needed answers
 	// the whole super-frame — every segment is the same flow.
-	mtu := p.innerMTU()
 	if mtu > 0 && NeedsFragmentation(segs[0], mtu) {
 		p.drops[DropTooBig].Add(uint64(len(segs)))
 		if reply := FragNeeded(segs[0], mtu); reply != nil {

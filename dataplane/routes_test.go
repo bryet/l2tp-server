@@ -179,3 +179,27 @@ func TestRouteTableDualStack(t *testing.T) {
 		t.Error("v6 lookup matched in a v4-only table")
 	}
 }
+
+func BenchmarkRouteTableLookup(b *testing.B) {
+	var rt routeTable
+	tunnel := &namedTunnel{name: "benchmark"}
+	rt.insert(netip.MustParsePrefix("0.0.0.0/0"), tunnel)
+	rt.insert(netip.MustParsePrefix("10.0.0.0/8"), tunnel)
+	rt.insert(netip.MustParsePrefix("10.1.2.0/24"), tunnel)
+	rt.insert(netip.MustParsePrefix("::/0"), tunnel)
+	rt.insert(netip.MustParsePrefix("2001:db8::/32"), tunnel)
+
+	addresses := [...]netip.Addr{
+		netip.MustParseAddr("10.1.2.3"),
+		netip.MustParseAddr("192.0.2.1"),
+		netip.MustParseAddr("2001:db8::1"),
+		netip.MustParseAddr("2001:db9::1"),
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if rt.lookup(addresses[i&3]) == nil {
+			b.Fatal("route lookup unexpectedly returned nil")
+		}
+	}
+}
